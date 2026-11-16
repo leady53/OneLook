@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>OneLook — Personal AI Briefing</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">OL</div>
+        <div>
+          <h1 class="brand-title">OneLook briefing</h1>
+          <p id="statusSubtitle" class="brand-subtitle">Loading workspace state...</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="modeBadge" class="status-pill">Demo inbox</span>
+        <button id="manageBtn" type="button" class="btn btn-secondary">People & projects</button>
+        <button id="consolidateBtn" type="button" class="btn btn-primary">Run consolidation</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- Focal Hero: Briefing & Stale-Project Radar Bar -->
+    <section class="radar-banner" aria-labelledby="radarTitle">
+      <div class="radar-header">
+        <div>
+          <h2 id="radarTitle" class="radar-title">Briefing radar</h2>
+          <p id="radarSummary" class="radar-summary">Checking project pulse and priority queues...</p>
+        </div>
+        <div class="radar-metrics" aria-label="Quick counts">
+          <div class="metric-chip">
+            <span class="metric-value" id="metricFollowups">0</span>
+            <span class="metric-label">Open follow-ups</span>
+          </div>
+          <div class="metric-chip">
+            <span class="metric-value" id="metricVipChats">0</span>
+            <span class="metric-label">Priority chats</span>
+          </div>
+          <div class="metric-chip metric-chip-amber">
+            <span class="metric-value" id="metricStale">0</span>
+            <span class="metric-label">Need update</span>
+          </div>
+        </div>
+      </div>
+      <div id="staleAlertsContainer" class="stale-alerts"></div>
+    </section>
+
+    <!-- Mobile Tab Switcher (visible on phones / iPhone PWA) -->
+    <nav class="mobile-tabs" aria-label="View sections">
+      <button type="button" class="mobile-tab is-active" data-tab="briefing">Briefing</button>
+      <button type="button" class="mobile-tab" data-tab="schedule">Schedule</button>
+      <button type="button" class="mobile-tab" data-tab="assistant">Assistant</button>
+    </nav>
+
+    <div class="workspace-grid">
+      <!-- Left Primary Column: Follow-ups, Priority Chats, Project Timelines -->
+      <div class="col-primary" data-panel="briefing">
+        <section class="sheet" aria-labelledby="followupsHeading">
+          <div class="sheet-head">
+            <div>
+              <h2 id="followupsHeading" class="sheet-title">Priority follow-ups</h2>
+              <p class="sheet-note">Ranked by VIP tier, Telegram Saved intent, urgency, and age</p>
+            </div>
+            <button id="toggleDoneBtn" type="button" class="btn btn-ghost">Show completed</button>
+          </div>
+
+          <form id="quickFollowupForm" class="inline-form">
+            <input
+              id="quickFollowupInput"
+              type="text"
+              class="text-input"
+              placeholder="Add follow-up item..."
+              aria-label="New follow-up title"
+              required
+            >
+            <button type="submit" class="btn btn-secondary">Add</button>
+          </form>
+
+          <ul id="followupsList" class="item-list"></ul>
+        </section>
+
+        <section class="sheet" aria-labelledby="chatsHeading">
+          <div class="sheet-head">
+            <div>
+              <h2 id="chatsHeading" class="sheet-title">Priority chats</h2>
+              <p class="sheet-note">WhatsApp and Telegram threads ordered by contact priority</p>
+            </div>
+          </div>
+          <ul id="priorityChatsList" class="chat-list"></ul>
+        </section>
+
+        <section class="sheet" aria-labelledby="projectsHeading">
+          <div class="sheet-head">
+            <div>
+              <h2 id="projectsHeading" class="sheet-title">Project pulse and timeline</h2>
+              <p class="sheet-note">Latest captured updates across chats with chronological history</p>
+            </div>
+          </div>
+          <div id="projectFilterBar" class="filter-bar" role="group" aria-label="Filter timeline by project"></div>
+          <div id="projectsCards" class="project-cards"></div>
+          <h3 class="sub-heading">Chronological timeline</h3>
+          <ol id="timelineList" class="timeline-rail"></ol>
+        </section>
+      </div>
+
+      <!-- Right Secondary Column: Calendar + Chatbot -->
+      <aside class="col-secondary">
+        <section class="sheet" data-panel="schedule" aria-labelledby="calendarHeading">
+          <div class="sheet-head">
+            <div>
+              <h2 id="calendarHeading" class="sheet-title">Schedule</h2>
+              <p id="calendarSourceNote" class="sheet-note">Local preview calendar</p>
+            </div>
+            <button id="addEventBtn" type="button" class="btn btn-primary-sm">Add event</button>
+          </div>
+          <ul id="calendarList" class="calendar-list"></ul>
+        </section>
+
+        <section class="sheet chat-sheet" data-panel="assistant" aria-labelledby="chatHeading">
+          <div class="sheet-head">
+            <div>
+              <h2 id="chatHeading" class="sheet-title">OneLook assistant</h2>
+              <p class="sheet-note">Ask about projects or add, edit, and remove calendar items</p>
+            </div>
+          </div>
+
+          <div class="prompt-chips" aria-label="Suggested prompts">
+            <button type="button" class="chip-btn" data-prompt="What is the latest update on Harbor Migration?">Harbor status</button>
+            <button type="button" class="chip-btn" data-prompt="Add Project Atlas review tomorrow 10am to 11am">Add meeting</button>
+            <button type="button" class="chip-btn" data-prompt="What are my highest priority follow-ups?">Top priorities</button>
+          </div>
+
+          <div id="chatMessages" class="chat-thread" aria-live="polite"></div>
+
+          <form id="chatForm" class="chat-compose">
+            <input
+              id="chatInput"
+              type="text"
+              class="text-input"
+              placeholder="Ask OneLook or edit calendar..."
+              aria-label="Message OneLook assistant"
+              required
+            >
+            <button id="chatSendBtn" type="submit" class="btn btn-primary">Send</button>
+          </form>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <div id="toastBanner" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- Add / Edit Calendar Event Modal -->
+  <dialog id="eventDialog" class="modal-dialog" closedby="any" aria-labelledby="eventDialogTitle">
+    <form id="eventForm" class="modal-card">
+      <div class="modal-head">
+        <h2 id="eventDialogTitle">Add calendar event</h2>
+        <button type="button" id="eventCloseBtn" class="btn-icon" aria-label="Close modal">✕</button>
+      </div>
+      <input type="hidden" id="eventIdInput">
+      <label class="field">
+        <span>Title</span>
+        <input id="eventTitleInput" type="text" class="text-input" required autofocus>
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span>Start</span>
+          <input id="eventStartInput" type="datetime-local" class="text-input" required>
+        </label>
+        <label class="field">
+          <span>End</span>
+          <input id="eventEndInput" type="datetime-local" class="text-input" required>
+        </label>
+      </div>
+      <label class="field">
+        <span>Location or link</span>
+        <input id="eventLocationInput" type="text" class="text-input" placeholder="Google Meet, Office, WhatsApp Call">
+      </label>
+      <label class="field">
+        <span>Notes</span>
+        <textarea id="eventNotesInput" rows="2" class="text-input"></textarea>
+      </label>
+      <div class="modal-actions">
+        <button type="button" id="eventCancelBtn" class="btn btn-secondary">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save event</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Confirm Delete Calendar Event Modal -->
+  <dialog id="deleteEventDialog" class="modal-dialog" aria-labelledby="deleteDialogTitle">
+    <form method="dialog" class="modal-card modal-card-sm">
+      <h2 id="deleteDialogTitle">Remove calendar event?</h2>
+      <p id="deleteDialogBody" class="modal-body-text">This removes the item from your schedule.</p>
+      <div class="modal-actions">
+        <button value="cancel" class="btn btn-secondary" autofocus>Keep event</button>
+        <button value="delete" class="btn btn-danger">Remove event</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Manage VIP Contacts & Projects Modal -->
+  <dialog id="manageDialog" class="modal-dialog" closedby="any" aria-labelledby="manageDialogTitle">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <h2 id="manageDialogTitle">VIP people and tracked projects</h2>
+        <button type="button" id="manageCloseBtn" class="btn-icon" aria-label="Close modal">✕</button>
+      </div>
+
+      <div class="manage-grid">
+        <section>
+          <h3 class="sub-heading">Add VIP contact</h3>
+          <form id="contactForm" class="stack-form">
+            <input id="contactNameInput" type="text" class="text-input" placeholder="Full name" required autofocus>
+            <div class="field-row">
+              <select id="contactPlatformInput" class="text-input" aria-label="Platform">
+                <option value="whatsapp">WhatsApp</option>
+                <option value="telegram">Telegram</option>
+                <option value="both">Both</option>
+              </select>
+              <select id="contactTierInput" class="text-input" aria-label="Priority tier">
+                <option value="1">P1 Critical VIP</option>
+                <option value="2" selected>P2 Important</option>
+                <option value="3">P3 Normal</option>
+              </select>
+            </div>
+            <input id="contactRoleInput" type="text" class="text-input" placeholder="Role or context note">
+            <button type="submit" class="btn btn-secondary">Save contact</button>
+          </form>
+          <ul id="manageContactsList" class="compact-list"></ul>
+        </section>
+
+        <section>
+          <h3 class="sub-heading">Track project</h3>
+          <form id="projectForm" class="stack-form">
+            <input id="projectNameInput" type="text" class="text-input" placeholder="Project name (e.g. Project Orion)" required>
+            <input id="projectKeywordsInput" type="text" class="text-input" placeholder="Keywords comma-separated (orion, vendor)">
+            <div class="field-row">
+              <select id="projectOwnerInput" class="text-input" aria-label="Project owner"></select>
+              <input id="projectStaleDaysInput" type="number" min="1" max="30" value="3" class="text-input" aria-label="Silence threshold in days">
+            </div>
+            <button type="submit" class="btn btn-secondary">Add project</button>
+          </form>
+
+          <div class="settings-box">
+            <h3 class="sub-heading">Sync mode</h3>
+            <label class="toggle-row">
+              <input id="demoModeToggle" type="checkbox">
+              <span>Use built-in Demo Inbox (disable when Beeper Desktop is running)</span>
+            </label>
+          </div>
+        </section>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Stale Project Prompt / Check-in Draft & Manual Update Modal -->
+  <dialog id="checkinDialog" class="modal-dialog" closedby="any" aria-labelledby="checkinDialogTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="checkinDialogTitle">Project check-in</h2>
+        <button type="button" id="checkinCloseBtn" class="btn-icon" aria-label="Close modal">✕</button>
+      </div>
+      <p id="checkinProjectMeta" class="modal-body-text"></p>
+
+      <label class="field">
+        <span>Draft check-in message (copy to WhatsApp or Telegram — never auto-sent)</span>
+        <textarea id="checkinDraftText" rows="3" class="text-input"></textarea>
+      </label>
+      <div class="modal-actions-left">
+        <button type="button" id="copyDraftBtn" class="btn btn-secondary">Copy draft</button>
+      </div>
+
+      <hr class="divider">
+
+      <form id="manualUpdateForm" class="stack-form">
+        <input type="hidden" id="manualUpdateProjectId">
+        <label class="field">
+          <span>Or log the latest update now</span>
+          <input id="manualUpdateSummary" type="text" class="text-input" placeholder="e.g. Vendor confirmed Nov 20 maintenance window" required>
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="checkinDoneBtn" class="btn btn-secondary">Close</button>
+          <button type="submit" class="btn btn-primary">Save update</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

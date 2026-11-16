@@ -1,0 +1,21 @@
+# Virtual environments & Python cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local runtime state & secrets
+data/*.db*
+data/token.json
+data/credentials.json
+data/settings.json
+migration_bundle_*.zip
+.env*
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
