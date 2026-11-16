@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$BatchFile = Join-Path $RepoRoot "scripts\windows\start_onelook_24x7.bat"
+$BatchFile = Join-Path $RepoRoot "scripts\windows\start_24x7.bat"
 $TaskName = "OneLookPersonalAssistant"
 
 $Action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$BatchFile`"" -WorkingDirectory $RepoRoot

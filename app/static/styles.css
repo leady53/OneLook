@@ -954,6 +954,18 @@ dialog::backdrop {
   font-size: 0.84rem;
 }
 
+.compact-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.tier-select {
+  width: auto;
+  padding: 0.22rem 0.45rem;
+  font-size: 0.78rem;
+}
+
 .settings-box {
   margin-top: 1rem;
   padding-top: 0.75rem;

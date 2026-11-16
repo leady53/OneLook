@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.cli import run_doctor
 from app.config import get_data_dir, load_settings, save_settings
 from app.db import Database
 from app.integrations.ai_engine import AIEngine
@@ -23,6 +24,7 @@ from app.models import (
     CalendarEventUpdate,
     ChatTurnRequest,
     ContactCreate,
+    ContactUpdate,
     FollowUpCreate,
     FollowUpPatch,
     ProjectCreate,
@@ -35,7 +37,68 @@ from app.services.consolidator import ConsolidatorService
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
-def _build_system_status(db: Database, cal: CalendarService) -> dict[str, Any]:
+class SchedulerController:
+    """Manages APScheduler cron jobs dynamically so 24/7 mode toggles live."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self.scheduler = BackgroundScheduler()
+        self.enabled = False
+
+    def configure(self, enabled: bool, times: list[str]) -> None:
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            if self.scheduler.running:
+                self.scheduler.remove_all_jobs()
+            return
+
+        if not self.scheduler.running:
+            self.scheduler.start()
+        self.scheduler.remove_all_jobs()
+        for idx, hhmm in enumerate(times):
+            try:
+                hour_str, min_str = hhmm.strip().split(":", 1)
+                hour = int(hour_str)
+                minute = int(min_str)
+                if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                    continue
+                self.scheduler.add_job(
+                    lambda: ConsolidatorService(self.db).run_pass(push_telegram=True),
+                    "cron",
+                    id=f"onelook_sync_{idx}",
+                    hour=hour,
+                    minute=minute,
+                )
+            except Exception:
+                continue
+
+    def is_active(self) -> bool:
+        return bool(self.enabled and self.scheduler.running and len(self.scheduler.get_jobs()) > 0)
+
+    def active_jobs(self) -> list[dict[str, str]]:
+        if not self.scheduler.running:
+            return []
+        jobs = []
+        for job in self.scheduler.get_jobs():
+            next_run = getattr(job, "next_run_time", None)
+            jobs.append(
+                {
+                    "id": job.id,
+                    "next_run": next_run.isoformat() if next_run else "",
+                }
+            )
+        return jobs
+
+    def shutdown(self) -> None:
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+
+
+def _build_system_status(
+    db: Database,
+    cal: CalendarService,
+    scheduler_ctrl: Optional[SchedulerController] = None,
+) -> dict[str, Any]:
     settings = load_settings()
     ai = AIEngine(settings)
     if settings.demo_mode:
@@ -53,16 +116,22 @@ def _build_system_status(db: Database, cal: CalendarService) -> dict[str, Any]:
         "ai_plan_note": "Gemini Flash batching (AI Plus quota-safe)",
         "scheduled_sync_enabled": settings.scheduled_sync_enabled,
         "scheduled_sync_times": settings.scheduled_sync_times,
+        "scheduler_active": scheduler_ctrl.is_active() if scheduler_ctrl else False,
+        "scheduler_jobs": scheduler_ctrl.active_jobs() if scheduler_ctrl else [],
         "last_sync": db.get_last_sync_run(),
     }
 
 
-def _build_dashboard_payload(db: Database, cal: CalendarService) -> dict[str, Any]:
+def _build_dashboard_payload(
+    db: Database,
+    cal: CalendarService,
+    scheduler_ctrl: Optional[SchedulerController] = None,
+) -> dict[str, Any]:
     projects = db.list_projects()
     stale_projects = [p for p in projects if p.get("is_stale")]
     settings = load_settings()
     return {
-        "system_status": _build_system_status(db, cal),
+        "system_status": _build_system_status(db, cal, scheduler_ctrl),
         "stale_projects": stale_projects,
         "projects": projects,
         "follow_ups": db.list_follow_ups(include_done=True),
@@ -84,6 +153,7 @@ def create_app(
     db = Database(db_path=db_path)
     resolved_data_dir = Path(data_dir) if data_dir else get_data_dir()
     cal = CalendarService(db, data_dir=resolved_data_dir)
+    scheduler_ctrl = SchedulerController(db)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -91,32 +161,23 @@ def create_app(
         if sync_on_start or os.getenv("ONELOOK_SYNC_ON_START") == "1":
             ConsolidatorService(db).run_pass(push_telegram=True)
 
-        scheduler: Optional[BackgroundScheduler] = None
         settings = load_settings()
-        if scheduled_sync or settings.scheduled_sync_enabled or os.getenv("ONELOOK_SCHEDULED_SYNC") == "1":
-            scheduler = BackgroundScheduler()
-            for hhmm in settings.scheduled_sync_times:
-                try:
-                    hour_str, min_str = hhmm.strip().split(":", 1)
-                    scheduler.add_job(
-                        lambda: ConsolidatorService(db).run_pass(push_telegram=True),
-                        "cron",
-                        hour=int(hour_str),
-                        minute=int(min_str),
-                    )
-                except Exception:
-                    continue
-            scheduler.start()
+        sched_enabled = (
+            scheduled_sync
+            or settings.scheduled_sync_enabled
+            or os.getenv("ONELOOK_SCHEDULED_SYNC") == "1"
+        )
+        scheduler_ctrl.configure(sched_enabled, settings.scheduled_sync_times)
 
         try:
             yield
         finally:
-            if scheduler is not None:
-                scheduler.shutdown(wait=False)
+            scheduler_ctrl.shutdown()
 
     app = FastAPI(title="OneLook Personal AI Assistant", lifespan=lifespan)
     app.state.db = db
     app.state.cal = cal
+    app.state.scheduler_ctrl = scheduler_ctrl
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.get("/")
@@ -132,14 +193,21 @@ def create_app(
 
     @app.get("/api/dashboard")
     def get_dashboard() -> dict[str, Any]:
-        return _build_dashboard_payload(db, cal)
+        return _build_dashboard_payload(db, cal, scheduler_ctrl)
+
+    @app.get("/api/doctor")
+    def api_doctor() -> dict[str, Any]:
+        diag = run_doctor(db)
+        diag["scheduler_active"] = scheduler_ctrl.is_active()
+        diag["scheduler_jobs"] = scheduler_ctrl.active_jobs()
+        return diag
 
     @app.post("/api/consolidate")
     def run_consolidation(push_telegram: bool = Query(default=False)) -> dict[str, Any]:
         result = ConsolidatorService(db).run_pass(push_telegram=push_telegram)
         return {
             "result": result,
-            "dashboard": _build_dashboard_payload(db, cal),
+            "dashboard": _build_dashboard_payload(db, cal, scheduler_ctrl),
         }
 
     @app.post("/api/follow-ups")
@@ -177,13 +245,29 @@ def create_app(
             priority_tier=body.priority_tier,
             role_note=body.role_note,
         )
-        return {"contact": contact}
+        return {
+            "contact": contact,
+            "dashboard": _build_dashboard_payload(db, cal, scheduler_ctrl),
+        }
+
+    @app.patch("/api/contacts/{contact_id}")
+    def patch_contact(contact_id: int, body: ContactUpdate) -> dict[str, Any]:
+        updated = db.update_contact(contact_id, **body.model_dump(exclude_none=True))
+        if not updated:
+            raise HTTPException(status_code=404, detail="Contact not found")
+        return {
+            "contact": updated,
+            "dashboard": _build_dashboard_payload(db, cal, scheduler_ctrl),
+        }
 
     @app.delete("/api/contacts/{contact_id}")
     def delete_contact(contact_id: int) -> dict[str, Any]:
         if not db.delete_contact(contact_id):
             raise HTTPException(status_code=404, detail="Contact not found")
-        return {"deleted": True}
+        return {
+            "deleted": True,
+            "dashboard": _build_dashboard_payload(db, cal, scheduler_ctrl),
+        }
 
     @app.post("/api/projects")
     def create_project(body: ProjectCreate) -> dict[str, Any]:
@@ -286,9 +370,10 @@ def create_app(
         current = load_settings()
         updated = current.model_copy(update=body.model_dump(exclude_none=True))
         save_settings(updated)
+        scheduler_ctrl.configure(updated.scheduled_sync_enabled, updated.scheduled_sync_times)
         return {
             "settings": updated.model_dump(),
-            "system_status": _build_system_status(db, cal),
+            "system_status": _build_system_status(db, cal, scheduler_ctrl),
         }
 
     return app

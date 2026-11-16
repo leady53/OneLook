@@ -385,15 +385,41 @@ function renderManageLists(data) {
   contactsList.replaceChildren();
   for (const c of data.contacts || []) {
     const li = el("li", "compact-row");
-    const label = el("span", "", `${c.name} (P${c.priority_tier} ${c.platform})`);
+    const label = el("span", "", `${c.name} (${c.platform})`);
+
+    const rowActions = el("div", "compact-actions");
+    const tierSel = document.createElement("select");
+    tierSel.className = "text-input tier-select";
+    tierSel.setAttribute("aria-label", `Priority tier for ${c.name}`);
+    [
+      { val: "1", text: "P1 VIP" },
+      { val: "2", text: "P2 Important" },
+      { val: "3", text: "P3 Normal" }
+    ].forEach((optInfo) => {
+      const opt = el("option", "", optInfo.text);
+      opt.value = optInfo.val;
+      if (Number(c.priority_tier) === Number(optInfo.val)) opt.selected = true;
+      tierSel.appendChild(opt);
+    });
+    tierSel.addEventListener("change", async () => {
+      const res = await apiFetch(`/api/contacts/${c.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ priority_tier: Number(tierSel.value) })
+      });
+      renderAll(res.dashboard);
+      renderManageLists(res.dashboard);
+      showToast(`Updated ${c.name} priority and re-ranked queue`);
+    });
+
     const del = el("button", "btn btn-secondary btn-sm", "Remove");
     del.type = "button";
     del.addEventListener("click", async () => {
-      await apiFetch(`/api/contacts/${c.id}`, { method: "DELETE" });
-      await loadDashboard();
-      renderManageLists(state.dashboard);
+      const res = await apiFetch(`/api/contacts/${c.id}`, { method: "DELETE" });
+      renderAll(res.dashboard);
+      renderManageLists(res.dashboard);
     });
-    li.append(label, del);
+    rowActions.append(tierSel, del);
+    li.append(label, rowActions);
     contactsList.appendChild(li);
   }
 
@@ -410,6 +436,8 @@ function renderManageLists(data) {
 
   const settings = data.settings || {};
   document.getElementById("demoModeToggle").checked = Boolean(settings.demo_mode);
+  document.getElementById("scheduledSyncToggle").checked = Boolean(settings.scheduled_sync_enabled);
+  document.getElementById("scheduledTimesInput").value = (settings.scheduled_sync_times || []).join(", ");
 }
 
 function renderAll(data) {
@@ -579,12 +607,17 @@ function initEvents() {
       location: document.getElementById("eventLocationInput").value.trim(),
       notes: document.getElementById("eventNotesInput").value.trim()
     };
+    let savedRes;
     if (id) {
-      await apiFetch(`/api/calendar/${id}`, { method: "PUT", body: JSON.stringify(payload) });
-      showToast("Updated calendar event");
+      savedRes = await apiFetch(`/api/calendar/${id}`, { method: "PUT", body: JSON.stringify(payload) });
     } else {
-      await apiFetch("/api/calendar", { method: "POST", body: JSON.stringify(payload) });
-      showToast("Added calendar event");
+      savedRes = await apiFetch("/api/calendar", { method: "POST", body: JSON.stringify(payload) });
+    }
+    const conflicts = (savedRes && savedRes.event && savedRes.event.conflicts) || [];
+    if (conflicts.length > 0) {
+      showToast(`Saved event (overlaps with ${conflicts.map((c) => c.title).join(", ")})`);
+    } else {
+      showToast(id ? "Updated calendar event" : "Added calendar event");
     }
     document.getElementById("eventDialog").close();
     await loadDashboard();
@@ -652,6 +685,30 @@ function initEvents() {
     const updated = await loadDashboard();
     renderManageLists(updated);
     showToast(e.target.checked ? "Switched to Demo Inbox" : "Switched to Live Beeper mode");
+  });
+
+  document.getElementById("saveSettingsBtn").addEventListener("click", async () => {
+    const times = document.getElementById("scheduledTimesInput").value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await apiFetch("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        demo_mode: document.getElementById("demoModeToggle").checked,
+        scheduled_sync_enabled: document.getElementById("scheduledSyncToggle").checked,
+        scheduled_sync_times: times
+      })
+    });
+    const updated = await loadDashboard();
+    renderManageLists(updated);
+    showToast("Saved runtime and schedule settings");
+  });
+
+  document.getElementById("checkConnectorsBtn").addEventListener("click", async () => {
+    const diag = await apiFetch("/api/doctor");
+    document.getElementById("doctorOutput").textContent =
+      `Beeper: ${diag.beeper.detail} | Calendar: ${diag.calendar.label} | AI: ${diag.ai_engine} | 24/7 scheduler active: ${diag.scheduler_active}`;
   });
 
   document.getElementById("checkinCloseBtn").addEventListener("click", () => document.getElementById("checkinDialog").close());

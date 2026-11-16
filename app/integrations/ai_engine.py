@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import importlib.util
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Coroutine, Optional
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -31,6 +32,16 @@ ACTION_VERBS = (
     "need",
 )
 URGENT_HINTS = ("asap", "urgent", "today", "tomorrow", "friday", "thursday", "noon", "sla", "rollback", "deadline")
+
+
+def _run_coro_safely(coro_factory: Callable[[], Coroutine[Any, Any, str]]) -> str:
+    """Execute an async coroutine safely whether or not an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(coro_factory())).result(timeout=35)
+    except RuntimeError:
+        return asyncio.run(coro_factory())
 
 
 def _extract_json_block(text: str) -> Optional[dict[str, Any]]:
@@ -171,7 +182,7 @@ class AIEngine:
                             chunks.append(str(tok))
                         return "".join(chunks)
 
-                raw = asyncio.run(_ask())
+                raw = _run_coro_safely(_ask)
                 parsed = _extract_json_block(raw)
                 if parsed is not None:
                     return parsed, "antigravity-flash"
@@ -247,8 +258,8 @@ class AIEngine:
         sys_prompt = (
             "You are OneLook's message triage engine. Given new WhatsApp and Telegram messages "
             "(including Telegram Saved Messages), VIP contacts, and tracked projects, return JSON with keys: "
-            "'follow_ups' (list of {title, context_snippet, source_platform, chat_title, contact_id, project_id, urgency(1-3), due_hint, created_at}), "
-            "'timeline_events' (list of {project_id, occurred_at, source_platform, actor_name, summary, raw_excerpt}), "
+            "'follow_ups' (list of {title, context_snippet, source_platform, chat_title, source_message_id, contact_id, project_id, urgency(1-3), due_hint, created_at}), "
+            "'timeline_events' (list of {project_id, occurred_at, source_platform, actor_name, source_message_id, summary, raw_excerpt}), "
             "and 'chat_reply_flags' (dict mapping chat_id to boolean needs_reply)."
         )
         usr_prompt = json.dumps(
@@ -324,6 +335,7 @@ class AIEngine:
                         "context_snippet": msg.text,
                         "source_platform": msg.platform,
                         "chat_title": msg.chat_title,
+                        "source_message_id": msg.message_id,
                         "contact_id": contact["id"] if contact else None,
                         "project_id": project["id"] if project else None,
                         "urgency": urgency,
@@ -342,6 +354,7 @@ class AIEngine:
                         "occurred_at": msg.timestamp,
                         "source_platform": msg.platform,
                         "actor_name": msg.sender_name,
+                        "source_message_id": msg.message_id,
                         "summary": summary,
                         "raw_excerpt": msg.text,
                     }
@@ -399,7 +412,7 @@ class AIEngine:
             "project timelines, and Google Calendar. Answer concisely and ground all facts strictly in the provided context. "
             "Never claim you sent a message to a third-party contact (draft only). "
             "Respond strictly as JSON with keys: 'reply' (string) and 'tool_action' (null or object with 'action' in "
-            "['create_event', 'update_event', 'delete_event', 'mark_followup_done'])."
+            "['create_event', 'update_event', 'delete_event', 'mark_followup_done', 'log_project_update', 'search_messages'])."
         )
         usr_prompt = json.dumps(
             {
@@ -500,7 +513,42 @@ class AIEngine:
                 },
             }
 
-        # 4. Mark follow-up complete
+        # 4. Log project update ("Log update on Harbor Migration: vendor confirmed Saturday slot")
+        if any(w in low for w in ("log update", "add update", "record update", "update project")) and ":" in msg:
+            left_part, summary_part = msg.split(":", 1)
+            summary_clean = summary_part.strip()
+            matched_upd = None
+            for p in projects:
+                if p["name"].lower() in left_part.lower() or any(
+                    kw.lower() in left_part.lower() for kw in p.get("keywords", []) if len(kw) > 2
+                ):
+                    matched_upd = p
+                    break
+            if matched_upd and summary_clean:
+                return {
+                    "reply": f"Logged timeline update on {matched_upd['name']}: {summary_clean}",
+                    "tool_action": {
+                        "action": "log_project_update",
+                        "project_id": matched_upd["id"],
+                        "summary": summary_clean,
+                    },
+                }
+
+        # 5. Search messages ("Search messages for SLA", "What did Marcus say about rollout?")
+        search_match = re.match(
+            r"^(?:search(?:\s+messages|\s+chats)?\s+(?:for|about)|find\s+messages\s+(?:about|for)|what\s+did\s+\w+\s+say\s+about)\s+(.+)$",
+            msg,
+            flags=re.I,
+        )
+        if search_match:
+            query_str = search_match.group(1).strip(" ?.!")
+            if query_str:
+                return {
+                    "reply": f"Searching chats and project notes for '{query_str}'...",
+                    "tool_action": {"action": "search_messages", "query": query_str},
+                }
+
+        # 6. Mark follow-up complete
         if any(w in low for w in ("mark done", "complete ", "finish ")) and follow_ups:
             for f in follow_ups:
                 words = [w for w in f["title"].lower().split() if len(w) > 3]

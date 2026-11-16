@@ -256,11 +256,24 @@
           </form>
 
           <div class="settings-box">
-            <h3 class="sub-heading">Sync mode</h3>
+            <h3 class="sub-heading">Runtime and 24/7 schedule</h3>
             <label class="toggle-row">
               <input id="demoModeToggle" type="checkbox">
               <span>Use built-in Demo Inbox (disable when Beeper Desktop is running)</span>
             </label>
+            <label class="toggle-row">
+              <input id="scheduledSyncToggle" type="checkbox">
+              <span>Enable scheduled 24/7 background consolidation</span>
+            </label>
+            <label class="field">
+              <span>Batch sync times (24h HH:MM, comma-separated)</span>
+              <input id="scheduledTimesInput" type="text" class="text-input" placeholder="09:00, 13:00, 18:00">
+            </label>
+            <div class="modal-actions-left">
+              <button type="button" id="saveSettingsBtn" class="btn btn-secondary">Save runtime settings</button>
+              <button type="button" id="checkConnectorsBtn" class="btn btn-secondary">Check connectors</button>
+            </div>
+            <p id="doctorOutput" class="modal-body-text"></p>
           </div>
         </section>
       </div>

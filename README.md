@@ -1,108 +1,112 @@
 # OneLook — Personal AI Briefing Dashboard & Assistant
 
-OneLook consolidates **Telegram** (especially *Saved Messages*) and **WhatsApp** into a mobile-ready **One-Look Dashboard & AI Chatbot** with VIP priority ranking, chronological project timelines, stale-project no-update prompts, and direct calendar **Add / Edit / Remove** controls.
+OneLook consolidates **Telegram** (especially *Saved Messages*) and **WhatsApp** into a mobile-ready **One-Look Dashboard & AI Chatbot** with VIP priority ranking, chronological project timelines, stale-project no-update prompts, and direct Google Calendar **Add / Edit / Remove** controls.
 
-Designed specifically for a **phased deployment** on a **Google AI Plus** subscription:
-- **Phase 1 (Now — MacBook On-Demand Consolidation):** Open your MacBook and double-click `scripts/mac/OneLook Consolidate.command` to pull delta messages, refresh timelines & follow-ups, and optionally push a summary digest to your iPhone via a private Telegram Bot.
-- **Phase 2 (Later — Permanent 24/7 Windows Laptop + iPhone PWA):** Export state with `scripts/migrate_bundle.py`, copy to a permanent Windows 10/11 PC, turn on scheduled batch syncs, and access the responsive PWA from your iPhone over Tailscale HTTPS.
+Every operating mode runs identically on **both macOS and Windows**—you can run headless Antigravity consolidation, the interactive WebApp, or the permanent 24/7 host on either platform without rewriting anything.
 
 ---
 
-## Architecture & Quota Protection
+## Symmetric Operating Modes (macOS & Windows)
+
+| Mode | Purpose | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| **Bootstrap** | Create `.venv`, install deps + optional `google-antigravity`, check `doctor` | `scripts/mac/setup.sh` | `scripts/windows/setup.bat` |
+| **Mode A — Headless One-Pass** | Pull delta chats, run Antigravity consolidation, push iPhone Telegram digest, exit | `scripts/mac/consolidate_once.command` | `scripts/windows/consolidate_once.bat` |
+| **Mode B — Interactive WebApp** | Sync on start + open `http://127.0.0.1:8000` dashboard & chatbot | `scripts/mac/start_webapp.command` | `scripts/windows/start_webapp.bat` |
+| **Mode C — Permanent 24/7 Service** | Background WebApp + scheduled batch syncs + auto-start at login + sleep guard | `scripts/mac/start_24x7.sh` + `register_launchagent.sh` | `scripts/windows/start_24x7.bat` + `register_startup_task.ps1` |
+| **Antigravity Skill** | Consolidate directly inside Antigravity Desktop / `agy` CLI (`fetch-delta` -> `apply-triage`) | `.gemini/skills/onelook-consolidate/SKILL.md` | Same |
+
+---
+
+## Architecture & Core Connectors
 
 ```text
 WhatsApp + Telegram (including Saved Messages)
         │  1-time QR link (Beeper Free tier)
         ▼
 Beeper Desktop Local API (http://127.0.0.1:23373)
-        │  Delta cursor pull + muted-group filtering in Python
-        ▼
-OneLook Backend (FastAPI + SQLite)
-  ├─ VIP Contact Ranking (P1 / P2 / P3 + Saved Messages boost)
-  ├─ Zero-Token Stale Project Detector (SQLite age vs threshold)
-  ├─ Batched AI Triage (Antigravity Gemini Flash -> local fallback)
-  └─ Google Calendar v3 OAuth (local SQLite preview when unlinked)
+  ├─ URL-encoded chatIDs + participants.items / isSelf Saved Messages detection
+  ├─ Attachment fallback ([Attachment: ...]) + muted group filtering
+  └─ Deferred cursors (only committed after SQLite persistence succeeds!)
         │
-        ├──► Desktop / iPhone PWA Dashboard (Add to Home Screen)
+        ▼
+OneLook Backend (FastAPI + SQLite + Unified CLI `python -m app.cli`)
+  ├─ Live VIP Contact Ranking (P1/P2/P3 + Saved Messages boost; auto-re-ranks on edit)
+  ├─ Idempotent Follow-ups & Chronological Timeline (out-of-order timestamp guard)
+  ├─ Zero-Token Stale Project Detector (SQLite age vs threshold + snooze)
+  ├─ Batched AI Triage (Antigravity Gemini Flash / Gemini API / local fallback)
+  └─ Google Calendar v3 OAuth (two-way sync + overlap conflict checks + local preview)
+        │
+        ├──► Desktop / iPhone PWA Dashboard (Add to Home Screen via Tailscale HTTPS)
         └──► Optional Private Telegram Bot Digest Push
 ```
 
 ### Protecting Your Google AI Plus Weekly Quota
-- **Cursor-based delta sync:** Every chat tracks `last_message_id` in SQLite. If no new messages arrived since your last run, AI is skipped (`0` tokens used).
+- **Deferred cursor-based delta sync:** Every chat tracks `last_message_id` in SQLite. Zero new messages = `0` AI calls.
 - **Pre-filtering before AI:** Muted, non-project group chats are filtered out in Python before reaching Gemini.
-- **Zero-token staleness checks:** Detecting *"No updates on Project X for 3+ days"* runs strictly in SQLite/Python; AI is only invoked when you request a check-in draft or ask the chatbot.
-- **Strict draft-only safety:** OneLook drafts check-in messages for you to review and copy — it never auto-sends WhatsApp or Telegram messages to contacts.
+- **Zero-token staleness checks:** Detecting *"No updates on Project X for 3+ days"* runs strictly in SQLite/Python; AI is only invoked when generating a check-in draft or answering a chat turn.
+- **Strict draft-only safety:** OneLook drafts check-in messages for review and copy—it never auto-sends WhatsApp or Telegram messages to contacts.
 
 ---
 
-## Quick Start (MacBook — Phase 1)
+## Quick Start (macOS or Windows)
 
-1. **Install & start:**
-   ```bash
-   chmod +x scripts/mac/setup_mac.sh "scripts/mac/OneLook Consolidate.command"
-   ./scripts/mac/setup_mac.sh
-   ```
-2. **Launch in Demo Mode immediately** (pre-loaded with realistic WhatsApp, Telegram *Saved Messages*, stale project alerts, and preview calendar items):
-   Double-click `scripts/mac/OneLook Consolidate.command` or run:
-   ```bash
-   .venv/bin/python -m app.main --sync-on-start
-   ```
+1. **Install dependencies:**
+   - **macOS:** `bash scripts/mac/setup.sh`
+   - **Windows:** `scripts\windows\setup.bat`
+2. **Try Demo Mode immediately** (pre-loaded with WhatsApp, Telegram *Saved Messages*, stale project prompts, and preview calendar items):
+   - **macOS:** `bash scripts/mac/start_webapp.command`
+   - **Windows:** `scripts\windows\start_webapp.bat`
    Open **http://127.0.0.1:8000**.
 
 3. **Connect Live Beeper Desktop (Free tier, 1 WhatsApp + 1 Telegram):**
-   - Open Beeper Desktop → **Settings → Developers → Beeper Desktop API** → Enable **Start on launch** and copy your Access Token.
-   - Store the token securely in macOS Keychain (never in plaintext `.env` files):
+   - In Beeper Desktop → **Settings → Developers → Beeper Desktop API**, enable **Start on launch** and copy your Access Token.
+   - Store the token securely in your OS vault (macOS Keychain / Windows Credential Manager):
      ```bash
-     .venv/bin/python -m app.cli_secrets --set onelook-beeper-token
+     # macOS
+     ".venv/bin/python" -m app.cli secrets --set onelook-beeper-token
+
+     # Windows
+     ".venv\Scripts\python.exe" -m app.cli secrets --set onelook-beeper-token
      ```
-   - In the OneLook web UI, click **People & projects** and uncheck **Use built-in Demo Inbox**.
+   - Open **People & projects** in the OneLook WebApp, uncheck **Use built-in Demo Inbox**, and click **Save runtime settings** (or **Check connectors**).
 
 4. **Connect Google Calendar (Optional — works with local preview until linked):**
-   - Download OAuth Desktop credentials JSON from Google Cloud Console to `data/credentials.json`.
+   - Save OAuth Desktop credentials from Google Cloud Console to `data/credentials.json`.
    - Run one-time OAuth sign-in:
-     ```bash
-     .venv/bin/python -m app.integrations.gcal --auth
-     ```
-   - On iPhone **Settings → Apps → Calendar → Calendar Accounts**, keep Google Calendar toggled on so events appear natively on your iPhone.
+     - macOS: `".venv/bin/python" -m app.integrations.gcal --auth`
+     - Windows: `".venv\Scripts\python.exe" -m app.integrations.gcal --auth`
+   - Keep Google Calendar toggled on inside iPhone **Settings → Apps → Calendar → Calendar Accounts** for instant native iPhone sync.
 
-5. **Optional Mobile Digest Push (MacBook → iPhone):**
-   - Create a private bot with `@BotFather`, store the token via `.venv/bin/python -m app.cli_secrets --set onelook-telegram-bot-token`, and save your `telegram_chat_id` in `data/settings.json`.
-
----
-
-## Migrating to Your Permanent 24/7 Windows Laptop (Phase 2)
-
-1. **Export state on MacBook:**
-   ```bash
-   .venv/bin/python scripts/migrate_bundle.py export
-   ```
-   *(Packs `onelook.db` and `settings.json`. Credentials stay safely inside OS vaults and are re-entered locally on Windows.)*
-
-2. **Bootstrap Windows 10/11 PC:**
-   - Clone this repo, copy the zip into the repo root, and run `scripts\windows\setup_windows.bat`.
-   - Restore state & re-store your Beeper token in **Windows Credential Manager**:
-     ```bat
-     .venv\Scripts\python.exe scripts\migrate_bundle.py import migration_bundle_YYYYMMDD_HHMMSS.zip
-     .venv\Scripts\python.exe -m app.cli_secrets --set onelook-beeper-token
-     ```
-   - Register auto-start at Windows logon:
-     ```powershell
-     powershell -ExecutionPolicy Bypass -File scripts\windows\register_startup_task.ps1
-     ```
-
-3. **Permanent Windows Laptop Checklist:**
-   - **Lid close action:** Control Panel → Power Options → *When I close the lid (Plugged in): Do nothing*.
-   - **Sleep:** Settings → Power & battery → *When plugged in, put my device to sleep after: Never*.
-   - **Private iPhone PWA Access:** Install Tailscale on Windows + iPhone and run:
-     ```powershell
-     tailscale serve --bg 8000
-     ```
-     Open the generated `https://<pc-name>.tailXXXX.ts.net` URL in iPhone Safari → **Share → Add to Home Screen**.
+5. **Toggle Permanent 24/7 Mode & iPhone PWA:**
+   - Enable **Enable scheduled 24/7 background consolidation** directly inside the WebApp (**People & projects → Runtime and 24/7 schedule**) or register auto-start:
+     - **macOS:** `bash scripts/mac/register_launchagent.sh` (uses `caffeinate -i` + `launchd`; remove anytime via `unregister_launchagent.sh`)
+     - **Windows:** `powershell -ExecutionPolicy Bypass -File scripts\windows\register_startup_task.ps1` (remove via `unregister_startup_task.ps1`), plus set Windows Power Options to **Never sleep** and **Lid close: Do nothing** when plugged in.
+   - Install **Tailscale** on the host machine and iPhone, run `tailscale serve --bg 8000`, and open the private `https://<host>.tailXXXX.ts.net` URL in iPhone Safari → **Share → Add to Home Screen**.
 
 ---
 
-## Running Tests
+## Moving State Between Any Mac and Windows Machine
 
 ```bash
-.venv/bin/pytest -v
+# Export SQLite state + non-secret settings (Mac or Windows)
+python -m app.cli migrate export
+
+# Restore on target machine, then re-enter vault tokens locally
+python -m app.cli migrate import migration_bundle_YYYYMMDD_HHMMSS.zip
+python -m app.cli secrets --set onelook-beeper-token
+```
+
+---
+
+## Running Tests & Diagnostics
+
+```bash
+# macOS
+".venv/bin/python" -m app.cli doctor
+".venv/bin/python" -m pytest -v
+
+# Windows
+".venv\Scripts\python.exe" -m app.cli doctor
+".venv\Scripts\python.exe" -m pytest -v
 ```

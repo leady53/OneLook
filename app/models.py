@@ -13,6 +13,14 @@ class ContactCreate(BaseModel):
     role_note: str = ""
 
 
+class ContactUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    handle: Optional[str] = None
+    platform: Optional[Literal["whatsapp", "telegram", "both"]] = None
+    priority_tier: Optional[int] = Field(default=None, ge=1, le=3)
+    role_note: Optional[str] = None
+
+
 class ProjectCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=140)
     owner_contact_id: Optional[int] = None
@@ -79,3 +87,14 @@ class SettingsPatch(BaseModel):
     ignore_muted_groups: Optional[bool] = None
     default_stale_days: Optional[int] = Field(default=None, ge=1, le=60)
     timezone: Optional[str] = None
+
+
+class TriageApplyPayload(BaseModel):
+    follow_ups: list[dict] = Field(default_factory=list)
+    timeline_events: list[dict] = Field(default_factory=list)
+    chat_snapshots: list[dict] = Field(default_factory=list)
+    chat_reply_flags: dict[str, bool] = Field(default_factory=dict)
+    pending_cursors: dict[str, str] = Field(default_factory=dict)
+    mode: str = "live"
+    messages_scanned: int = 0
+    engine_used: str = "antigravity-skill"
