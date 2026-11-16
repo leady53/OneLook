@@ -12,14 +12,13 @@ elif command -v /opt/homebrew/bin/python3 >/dev/null 2>&1; then
 fi
 
 echo "[OneLook] Creating virtual environment with $PYTHON_BIN ..."
-"$PYTHON_BIN" -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
+"$PYTHON_BIN" -m venv "$ROOT_DIR/.venv"
+"$ROOT_DIR/.venv/bin/python" -m pip install --upgrade pip
+"$ROOT_DIR/.venv/bin/python" -m pip install -r requirements.txt
 
 echo ""
 echo "[Optional] Install Google Antigravity SDK for Gemini AI Plus/Pro login?"
-echo "Run manually if desired: .venv/bin/pip install google-antigravity"
+echo "Run manually if desired: \".venv/bin/python\" -m pip install google-antigravity"
 echo ""
 echo "[Secrets] Store Beeper Desktop API token in macOS Keychain (never in .env):"
 echo "  .venv/bin/python -m app.cli_secrets --set onelook-beeper-token"
