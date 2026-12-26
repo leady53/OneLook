@@ -8,7 +8,7 @@ const state = {
   chatHistory: [
     {
       role: "assistant",
-      text: "Ready. Ask for latest project updates, priority follow-ups, or tell me to add, edit, or remove calendar events."
+      text: "Ready. Ask for latest project updates, search archived chats, review priority follow-ups, or manage calendar events."
     }
   ]
 };
@@ -18,6 +18,12 @@ const PLATFORM_LABELS = {
   telegram: "Telegram",
   whatsapp: "WhatsApp",
   manual: "Manual"
+};
+
+const COMMITMENT_LABELS = {
+  i_owe: { text: "I Owe", cls: "badge badge-i-owe" },
+  waiting_on: { text: "Waiting On", cls: "badge badge-waiting" },
+  note: { text: "Saved Note", cls: "badge badge-saved" }
 };
 
 function el(tag, className, text) {
@@ -34,12 +40,16 @@ function showToast(message) {
   clearTimeout(showToast._timer);
   showToast._timer = setTimeout(() => {
     toast.hidden = true;
-  }, 3200);
+  }, 3600);
 }
 
 async function apiFetch(url, options = {}) {
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      "X-OneLook-Request": "1",
+      ...(options.headers || {})
+    },
     ...options
   });
   if (!res.ok) {
@@ -53,10 +63,16 @@ async function apiFetch(url, options = {}) {
   return res.json();
 }
 
-function formatDateTime(isoStr) {
+function formatDateTime(isoStr, isAllDay = false) {
   if (!isoStr) return "";
   const dt = new Date(isoStr);
   if (Number.isNaN(dt.getTime())) return isoStr;
+  if (isAllDay) {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric"
+    }).format(dt) + " (All day)";
+  }
   return new Intl.DateTimeFormat(undefined, {
     month: "short",
     day: "numeric",
@@ -97,7 +113,7 @@ function renderRadar(data) {
   const lastSync = status.last_sync;
   const syncWhen = lastSync ? formatDateTime(lastSync.ran_at) : "Never";
   document.getElementById("statusSubtitle").textContent =
-    `${status.host_os || "Local"} host | ${status.ai_engine || "local"} | Last sync: ${syncWhen}`;
+    `${status.host_os || "Local"} host | ${status.ai_engine || "subscription"} | Last sync: ${syncWhen}`;
 
   document.getElementById("metricFollowups").textContent = String(openFollowups.length);
   document.getElementById("metricVipChats").textContent = String(vipChats.length);
@@ -187,8 +203,14 @@ function renderFollowups(data) {
     if (item.context_snippet) {
       content.appendChild(el("p", "followup-snippet", item.context_snippet));
     }
+    if (item.resolution_note) {
+      content.appendChild(el("p", "followup-snippet", `Note: ${item.resolution_note}`));
+    }
 
     const meta = el("div", "meta-row");
+    const cInfo = COMMITMENT_LABELS[item.commitment_type] || COMMITMENT_LABELS.i_owe;
+    meta.appendChild(el("span", cInfo.cls, cInfo.text));
+
     const tierBadge = makeTierBadge(item.contact_tier, item.contact_name);
     if (tierBadge) meta.appendChild(tierBadge);
 
@@ -344,7 +366,10 @@ function renderCalendar(data) {
     const top = el("div", "calendar-row-top");
 
     const info = el("div");
-    info.appendChild(el("div", "event-time", `${formatDateTime(ev.start_at)} - ${formatDateTime(ev.end_at)}`));
+    const timeText = ev.is_all_day
+      ? formatDateTime(ev.start_at, true)
+      : `${formatDateTime(ev.start_at)} - ${formatDateTime(ev.end_at)}`;
+    info.appendChild(el("div", "event-time", timeText));
     info.appendChild(el("div", "event-title", ev.title));
 
     const actions = el("div", "meta-row");
@@ -363,6 +388,40 @@ function renderCalendar(data) {
     const details = [ev.location, ev.notes].filter(Boolean).join(" | ");
     if (details) li.appendChild(el("p", "event-meta", details));
     list.appendChild(li);
+  }
+}
+
+function renderDynamicPromptChips(data) {
+  const container = document.getElementById("promptChips");
+  if (!container) return;
+  container.replaceChildren();
+
+  const projects = data.projects || [];
+  const stale = data.stale_projects || [];
+  const focusProj = stale[0] || projects[0];
+  const chips = [];
+  if (focusProj) {
+    chips.push({
+      label: `${focusProj.name} status`,
+      prompt: `What is the latest update on ${focusProj.name}?`
+    });
+  }
+  chips.push({
+    label: "Top priorities",
+    prompt: "What are my highest priority follow-ups?"
+  });
+  chips.push({
+    label: "Add meeting",
+    prompt: focusProj
+      ? `Add ${focusProj.name} check-in tomorrow 10am to 11am`
+      : "Add Client Sync tomorrow 10am to 11am"
+  });
+
+  for (const c of chips) {
+    const btn = el("button", "chip-btn", c.label);
+    btn.type = "button";
+    btn.addEventListener("click", () => sendChatPrompt(c.prompt));
+    container.appendChild(btn);
   }
 }
 
@@ -423,6 +482,47 @@ function renderManageLists(data) {
     contactsList.appendChild(li);
   }
 
+  const projectsList = document.getElementById("manageProjectsList");
+  if (projectsList) {
+    projectsList.replaceChildren();
+    for (const p of data.projects || []) {
+      const li = el("li", "compact-row");
+      const label = el("span", "", `${p.name} (${p.stale_days_threshold}d)`);
+      const rowActions = el("div", "compact-actions");
+
+      const daysInput = document.createElement("input");
+      daysInput.type = "number";
+      daysInput.min = "1";
+      daysInput.max = "60";
+      daysInput.value = String(p.stale_days_threshold);
+      daysInput.className = "text-input tier-select";
+      daysInput.style.width = "62px";
+      daysInput.setAttribute("aria-label", `Stale days for ${p.name}`);
+      daysInput.addEventListener("change", async () => {
+        const res = await apiFetch(`/api/projects/${p.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ stale_days_threshold: Number(daysInput.value || 3) })
+        });
+        renderAll(res.dashboard);
+        renderManageLists(res.dashboard);
+        showToast(`Updated ${p.name} silence threshold`);
+      });
+
+      const del = el("button", "btn btn-secondary btn-sm", "Remove");
+      del.type = "button";
+      del.addEventListener("click", async () => {
+        const res = await apiFetch(`/api/projects/${p.id}`, { method: "DELETE" });
+        if (state.selectedProjectId === p.id) state.selectedProjectId = null;
+        renderAll(res.dashboard);
+        renderManageLists(res.dashboard);
+        showToast(`Removed project ${p.name}`);
+      });
+      rowActions.append(daysInput, del);
+      li.append(label, rowActions);
+      projectsList.appendChild(li);
+    }
+  }
+
   const ownerSel = document.getElementById("projectOwnerInput");
   ownerSel.replaceChildren();
   const noneOpt = el("option", "", "Unassigned");
@@ -437,7 +537,14 @@ function renderManageLists(data) {
   const settings = data.settings || {};
   document.getElementById("demoModeToggle").checked = Boolean(settings.demo_mode);
   document.getElementById("scheduledSyncToggle").checked = Boolean(settings.scheduled_sync_enabled);
+  document.getElementById("ignoreMutedToggle").checked = Boolean(settings.ignore_muted_groups);
+  document.getElementById("downloadMediaToggle").checked = Boolean(settings.download_beeper_media);
+  document.getElementById("telegramMtprotoToggle").checked = Boolean(settings.telegram_mtproto_enabled);
   document.getElementById("scheduledTimesInput").value = (settings.scheduled_sync_times || []).join(", ");
+  document.getElementById("timezoneInput").value = settings.timezone || "Asia/Singapore";
+  document.getElementById("beeperUrlInput").value = settings.beeper_base_url || "http://127.0.0.1:23373";
+  document.getElementById("telegramChatIdInput").value = settings.telegram_chat_id || "";
+  document.getElementById("tailscaleUsersInput").value = (settings.allowed_tailscale_users || []).join(", ");
 }
 
 function renderAll(data) {
@@ -447,6 +554,7 @@ function renderAll(data) {
   renderPriorityChats(data);
   renderProjectsAndTimeline(data);
   renderCalendar(data);
+  renderDynamicPromptChips(data);
   renderChat();
 }
 
@@ -474,7 +582,7 @@ function openEventModal(existing = null) {
 function openDeleteModal(ev) {
   state.pendingDeleteEventId = ev.id;
   document.getElementById("deleteDialogBody").textContent =
-    `Remove "${ev.title}" (${formatDateTime(ev.start_at)}) from your calendar?`;
+    `Remove "${ev.title}" (${formatDateTime(ev.start_at, ev.is_all_day)}) from your calendar?`;
   document.getElementById("deleteEventDialog").showModal();
 }
 
@@ -484,6 +592,7 @@ async function openCheckinModal(proj, focusUpdate = false) {
   document.getElementById("checkinProjectMeta").textContent =
     `Silence: ${proj.days_silent}d (threshold ${proj.stale_days_threshold}d) | Last note: ${proj.latest_summary}`;
   document.getElementById("manualUpdateProjectId").value = String(proj.id);
+  document.getElementById("checkinSuggestedChatId").value = "";
   document.getElementById("manualUpdateSummary").value = "";
   document.getElementById("checkinDraftText").value = "Generating draft...";
   dlg.showModal();
@@ -495,6 +604,9 @@ async function openCheckinModal(proj, focusUpdate = false) {
   try {
     const res = await apiFetch(`/api/projects/${proj.id}/draft-checkin`, { method: "POST" });
     document.getElementById("checkinDraftText").value = res.draft;
+    if (res.suggested_chat_id) {
+      document.getElementById("checkinSuggestedChatId").value = res.suggested_chat_id;
+    }
   } catch (err) {
     document.getElementById("checkinDraftText").value = err.message;
   }
@@ -542,9 +654,33 @@ function wireLightDismissFallback() {
   }
 }
 
+function copyTextSafely(text, fallbackInput) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    return navigator.clipboard.writeText(text).then(
+      () => true,
+      () => {
+        if (fallbackInput) {
+          fallbackInput.select();
+          return document.execCommand("copy");
+        }
+        return false;
+      }
+    );
+  }
+  if (fallbackInput) {
+    fallbackInput.select();
+    return Promise.resolve(document.execCommand("copy"));
+  }
+  return Promise.resolve(false);
+}
+
 function initEvents() {
   document.body.dataset.activeTab = "briefing";
   wireLightDismissFallback();
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
 
   document.querySelectorAll(".mobile-tab").forEach((tab) => {
     tab.addEventListener("click", () => {
@@ -580,15 +716,26 @@ function initEvents() {
   document.getElementById("quickFollowupForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = document.getElementById("quickFollowupInput");
+    const ctype = document.getElementById("quickFollowupType").value;
     const title = input.value.trim();
     if (!title) return;
     await apiFetch("/api/follow-ups", {
       method: "POST",
-      body: JSON.stringify({ title, source_platform: "manual", urgency: 2 })
+      body: JSON.stringify({ title, source_platform: "manual", urgency: 2, commitment_type: ctype })
     });
     input.value = "";
     await loadDashboard();
     showToast("Added follow-up");
+  });
+
+  document.getElementById("refreshCalendarBtn").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/calendar?refresh=true");
+      await loadDashboard();
+      showToast("Calendar refreshed");
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   document.getElementById("addEventBtn").addEventListener("click", () => openEventModal(null));
@@ -661,12 +808,14 @@ function initEvents() {
   document.getElementById("projectForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const rawKw = document.getElementById("projectKeywordsInput").value;
+    const rawLinked = document.getElementById("projectLinkedChatsInput").value;
     const ownerVal = document.getElementById("projectOwnerInput").value;
     await apiFetch("/api/projects", {
       method: "POST",
       body: JSON.stringify({
         name: document.getElementById("projectNameInput").value.trim(),
         keywords: rawKw.split(",").map((s) => s.trim()).filter(Boolean),
+        linked_chats: rawLinked.split(",").map((s) => s.trim()).filter(Boolean),
         owner_contact_id: ownerVal ? Number(ownerVal) : null,
         stale_days_threshold: Number(document.getElementById("projectStaleDaysInput").value || 3)
       })
@@ -692,32 +841,59 @@ function initEvents() {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
+    const tsUsers = document.getElementById("tailscaleUsersInput").value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     await apiFetch("/api/settings", {
       method: "PUT",
       body: JSON.stringify({
         demo_mode: document.getElementById("demoModeToggle").checked,
         scheduled_sync_enabled: document.getElementById("scheduledSyncToggle").checked,
-        scheduled_sync_times: times
+        ignore_muted_groups: document.getElementById("ignoreMutedToggle").checked,
+        download_beeper_media: document.getElementById("downloadMediaToggle").checked,
+        telegram_mtproto_enabled: document.getElementById("telegramMtprotoToggle").checked,
+        scheduled_sync_times: times,
+        timezone: document.getElementById("timezoneInput").value.trim() || "Asia/Singapore",
+        beeper_base_url: document.getElementById("beeperUrlInput").value.trim() || "http://127.0.0.1:23373",
+        telegram_chat_id: document.getElementById("telegramChatIdInput").value.trim(),
+        allowed_tailscale_users: tsUsers
       })
     });
     const updated = await loadDashboard();
     renderManageLists(updated);
-    showToast("Saved runtime and schedule settings");
+    showToast("Saved runtime and connector settings");
   });
 
   document.getElementById("checkConnectorsBtn").addEventListener("click", async () => {
     const diag = await apiFetch("/api/doctor");
     document.getElementById("doctorOutput").textContent =
-      `Beeper: ${diag.beeper.detail} | Calendar: ${diag.calendar.label} | AI: ${diag.ai_engine} | 24/7 scheduler active: ${diag.scheduler_active}`;
+      `Beeper: ${diag.beeper.detail} | MTProto: ${diag.telegram_mtproto.label} | Calendar: ${diag.calendar.label} | AI: ${diag.ai_engine} | SQLite: ${diag.sqlite.journal_mode} (FTS5=${diag.sqlite.fts5_enabled}, ${diag.sqlite.archived_messages} msgs) | 24/7 scheduler: ${diag.scheduler_active}`;
   });
 
   document.getElementById("checkinCloseBtn").addEventListener("click", () => document.getElementById("checkinDialog").close());
   document.getElementById("checkinDoneBtn").addEventListener("click", () => document.getElementById("checkinDialog").close());
 
+  document.getElementById("openBeeperDraftBtn").addEventListener("click", async () => {
+    const pid = document.getElementById("manualUpdateProjectId").value;
+    const txt = document.getElementById("checkinDraftText").value.trim();
+    const chatId = document.getElementById("checkinSuggestedChatId").value.trim();
+    if (!pid || !txt) return;
+    try {
+      const res = await apiFetch(`/api/projects/${pid}/focus-draft`, {
+        method: "POST",
+        body: JSON.stringify({ chat_id: chatId || null, draft_text: txt })
+      });
+      showToast(res.detail || (res.ok ? "Opened draft in Beeper composer" : "Could not open draft in Beeper"));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
   document.getElementById("copyDraftBtn").addEventListener("click", async () => {
-    const txt = document.getElementById("checkinDraftText").value;
-    await navigator.clipboard.writeText(txt);
-    showToast("Copied check-in draft to clipboard");
+    const area = document.getElementById("checkinDraftText");
+    const ok = await copyTextSafely(area.value, area);
+    showToast(ok ? "Copied check-in draft to clipboard" : "Select and copy the draft text manually");
   });
 
   document.getElementById("manualUpdateForm").addEventListener("submit", async (e) => {
@@ -740,10 +916,6 @@ function initEvents() {
     const msg = input.value;
     input.value = "";
     await sendChatPrompt(msg);
-  });
-
-  document.querySelectorAll(".chip-btn").forEach((btn) => {
-    btn.addEventListener("click", () => sendChatPrompt(btn.dataset.prompt || ""));
   });
 }
 

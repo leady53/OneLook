@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/com.onelook.assistant.plist"
 LOG_DIR="$ROOT_DIR/data"
+GUI_DOMAIN="gui/$(id -u)"
 
 mkdir -p "$PLIST_DIR" "$LOG_DIR"
 
@@ -34,7 +35,8 @@ cat >"$PLIST_PATH" <<EOF
 </plist>
 EOF
 
-launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
-launchctl load "$PLIST_PATH"
-echo "[OK] Registered macOS LaunchAgent at $PLIST_PATH"
+launchctl bootout "$GUI_DOMAIN" "$PLIST_PATH" >/dev/null 2>&1 || launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null || launchctl load "$PLIST_PATH"
+echo "[OK] Registered macOS LaunchAgent at $PLIST_PATH ($GUI_DOMAIN)"
+echo "Note: caffeinate -i prevents idle sleep while the MacBook lid is open (or in AC Clamshell Mode with an external display)."
 echo "Tip: Run 'tailscale serve --bg 8000' once so your iPhone can open OneLook over private HTTPS."

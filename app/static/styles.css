@@ -1001,6 +1001,27 @@ dialog::backdrop {
   font-weight: 500;
 }
 
+.inline-form-3 {
+  grid-template-columns: 1fr auto auto;
+}
+
+.compact-select {
+  width: auto;
+  min-width: 112px;
+}
+
+.badge-i-owe {
+  background-color: var(--bg-subtle);
+  color: var(--accent-cobalt);
+  border: 1px solid var(--border-color);
+}
+
+.badge-waiting {
+  background-color: var(--amber-bg);
+  color: var(--amber-ink);
+  border: 1px solid var(--amber-border);
+}
+
 @media (max-width: 960px) {
   .workspace-grid {
     grid-template-columns: 1fr;

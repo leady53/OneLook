@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import sys
 
-from app.config import SECRET_ENV_MAP, check_app_secret, set_app_secret
+from app.config import SECRET_ENV_MAP, check_app_secret, delete_app_secret, set_app_secret
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Zero-leak CLI for storing and verifying OneLook credentials in the OS vault."""
+    """Zero-leak CLI for storing, verifying, and removing OneLook credentials in the OS vault."""
     parser = argparse.ArgumentParser(
         description="Manage OneLook secrets securely in macOS Keychain or Windows Credential Manager."
     )
@@ -17,6 +16,11 @@ def main(argv: list[str] | None = None) -> int:
         "--set",
         metavar="SERVICE",
         help="Store a secret interactively with hidden input (e.g. onelook-beeper-token).",
+    )
+    group.add_argument(
+        "--delete",
+        metavar="SERVICE",
+        help="Delete a stored secret from the OS vault.",
     )
     group.add_argument(
         "--check",
@@ -47,6 +51,12 @@ def main(argv: list[str] | None = None) -> int:
             if not ok:
                 missing += 1
         return 0 if missing == 0 else 1
+
+    if args.delete:
+        service = args.delete.strip()
+        delete_app_secret(service)
+        print(f"[OK] Removed '{service}' from OS vault (if present).")
+        return 0
 
     service = args.set.strip()
     try:

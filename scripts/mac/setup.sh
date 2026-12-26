@@ -16,15 +16,18 @@ echo "[OneLook] Creating virtual environment with $PYTHON_BIN ..."
 "$ROOT_DIR/.venv/bin/python" -m pip install --upgrade pip
 "$ROOT_DIR/.venv/bin/python" -m pip install -r requirements.txt
 
-echo "[OneLook] Attempting optional Google Antigravity SDK install..."
-"$ROOT_DIR/.venv/bin/python" -m pip install google-antigravity >/dev/null 2>&1 || \
-  echo "[INFO] Skipped google-antigravity (install later with: \".venv/bin/python\" -m pip install google-antigravity)"
+if command -v agy >/dev/null 2>&1; then
+  echo "[OneLook] Found Antigravity CLI (agy) — headless subscription triage is available."
+else
+  echo "[INFO] Antigravity CLI (agy) not found on PATH. You can still run subscription consolidation directly from Antigravity Desktop / Antigravity Remote."
+fi
 
 echo ""
 "$ROOT_DIR/.venv/bin/python" -m app.cli doctor || true
 echo ""
 echo "[Next Steps]"
 echo "  Store Beeper token : \".venv/bin/python\" -m app.cli secrets --set onelook-beeper-token"
+echo "  Antigravity Remote : Ask Antigravity on iPhone to consolidate OneLook chats"
 echo "  One-pass run       : bash scripts/mac/consolidate_once.command"
 echo "  Interactive WebApp : bash scripts/mac/start_webapp.command"
 echo "  24/7 Daemon        : bash scripts/mac/register_launchagent.sh"

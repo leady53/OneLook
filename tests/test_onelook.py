@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import app.config as cfg_mod
 from app.cli import main as cli_main
 from app.config import AppSettings, save_settings
 from app.db import Database, compute_priority_score, to_iso, utc_now
+from app.integrations.ai_engine import AIEngine, _extract_json_block, _parse_time_expression
 from app.integrations.beeper import BeeperClient
+from app.integrations.gcal import CalendarService, normalize_gcal_span
 from app.main import create_app
+from app.services.chat_assistant import ChatAssistantService
 from app.services.consolidator import ConsolidatorService
 from scripts.migrate_bundle import export_bundle, import_bundle
 
@@ -73,6 +79,24 @@ def test_vip_priority_ranking_and_live_contact_tier_rerank(client: TestClient) -
     assert samir_fu_after["priority_score"] > liam_fu_after["priority_score"]
 
 
+def test_contact_matching_avoids_short_false_positives_and_live_age_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "match_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("ONELOOK_DATA_DIR", str(data_dir))
+    db = Database(db_path=data_dir / "onelook.db")
+    db.create_contact("Alex Rivera", handle="@alex_r", priority_tier=1)
+    assert db.find_contact_by_name_or_handle("Al") is None
+    assert db.find_contact_by_name_or_handle("Alex Rivera") is not None
+    assert db.find_contact_by_name_or_handle("@alex_r") is not None
+
+    t0 = utc_now() - timedelta(hours=2)
+    fu = db.create_follow_up("Check invoice", urgency=2, created_at=to_iso(t0))
+    now_list = db.list_follow_ups(include_done=False, now=t0 + timedelta(hours=1))
+    later_list = db.list_follow_ups(include_done=False, now=t0 + timedelta(hours=24))
+    assert later_list[0]["id"] == fu["id"]
+    assert later_list[0]["priority_score"] > now_list[0]["priority_score"]
+
+
 def test_stale_project_detection_out_of_order_guard_and_clearing(client: TestClient) -> None:
     dash = client.get("/api/dashboard").json()
     stale_names = [p["name"] for p in dash["stale_projects"]]
@@ -99,6 +123,15 @@ def test_stale_project_detection_out_of_order_guard_and_clearing(client: TestCli
     draft_resp = client.post(f"/api/projects/{harbor['id']}/draft-checkin")
     assert draft_resp.status_code == 200
     assert "Harbor Migration" in draft_resp.json()["draft"]
+    assert draft_resp.json()["suggested_chat_id"] == "demo-wa-elena"
+
+    # Project edit & delete endpoints
+    upd_proj = client.patch(
+        f"/api/projects/{harbor['id']}",
+        json={"stale_days_threshold": 5, "linked_chats": ["Harbor Infra", "Elena Rostova"]},
+    )
+    assert upd_proj.status_code == 200
+    assert upd_proj.json()["project"]["stale_days_threshold"] == 5
 
     log_resp = client.post(
         f"/api/projects/{harbor['id']}/update",
@@ -114,7 +147,7 @@ def test_stale_project_detection_out_of_order_guard_and_clearing(client: TestCli
     assert "Harbor Migration" not in [p["name"] for p in updated_dash["stale_projects"]]
 
 
-def test_beeper_v1_connector_and_deferred_cursor_atomicity(
+def test_beeper_v1_pagination_assets_focus_and_search_platform_fix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data_dir = tmp_path / "beeper_data"
@@ -122,15 +155,18 @@ def test_beeper_v1_connector_and_deferred_cursor_atomicity(
     monkeypatch.setenv("ONELOOK_DATA_DIR", str(data_dir))
     db = Database(db_path=data_dir / "onelook.db")
     db.seed_demo_data_if_empty()
-    settings = AppSettings(demo_mode=False, ignore_muted_groups=True)
+    settings = AppSettings(demo_mode=False, ignore_muted_groups=True, download_beeper_media=True)
 
     now = utc_now()
     room_saved = "!saved#1:beeper.local"
     room_wa = "!wa#marcus:beeper.local"
     room_muted = "!muted#noise:beeper.local"
+    focus_calls: list[dict[str, Any]] = []
+    sent_messages: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.raw_path.split(b"?")[0].decode("ascii")
+        params = dict(request.url.params)
         if path == "/v1/info":
             return httpx.Response(200, json={"version": "1.0"})
         if path == "/v1/accounts":
@@ -144,6 +180,23 @@ def test_beeper_v1_connector_and_deferred_cursor_atomicity(
                 },
             )
         if path == "/v1/chats":
+            if params.get("cursor") == "chat-page-2":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": room_muted,
+                                "title": "Random Weekend Chat",
+                                "accountID": "local-whatsapp_ba_1",
+                                "type": "group",
+                                "isMuted": True,
+                                "unreadCount": 99,
+                            }
+                        ],
+                        "hasMore": False,
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
@@ -176,21 +229,17 @@ def test_beeper_v1_connector_and_deferred_cursor_atomicity(
                                 ]
                             },
                         },
-                        {
-                            "id": room_muted,
-                            "title": "Random Weekend Chat",
-                            "accountID": "local-whatsapp_ba_1",
-                            "type": "group",
-                            "isMuted": True,
-                            "unreadCount": 99,
-                        },
-                    ]
+                    ],
+                    "oldestCursor": "chat-page-2",
+                    "hasMore": True,
                 },
             )
         if path == "/v1/chats/%21saved%231%3Abeeper.local/messages":
             return httpx.Response(
                 200,
                 json={
+                    "newestCursor": "cur-saved-1",
+                    "hasMore": False,
                     "items": [
                         {
                             "id": "tg-saved-att-9",
@@ -198,37 +247,87 @@ def test_beeper_v1_connector_and_deferred_cursor_atomicity(
                             "senderID": "@me:beeper",
                             "timestamp": to_iso(now - timedelta(minutes=5)),
                             "text": "",
-                            "attachments": [{"fileName": "atlas-checklist.pdf"}],
+                            "attachments": [
+                                {"fileName": "atlas-checklist.pdf", "srcURL": "mxc://beeper.local/abc123"}
+                            ],
                         }
-                    ]
+                    ],
                 },
             )
         if path == "/v1/chats/%21wa%23marcus%3Abeeper.local/messages":
+            if request.method == "POST":
+                sent_messages.append(request.content.decode("utf-8"))
+                return httpx.Response(200, json={"ok": True})
+            # Simulate forward cursor pagination returning 2 pages of new messages
+            if params.get("direction") == "after" and params.get("cursor") == "cur-wa-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "newestCursor": "cur-wa-2",
+                        "hasMore": True,
+                        "items": [
+                            {
+                                "id": f"wa-m-{i}",
+                                "sortKey": f"{i:04d}",
+                                "senderID": "@marcus:wa",
+                                "timestamp": to_iso(now - timedelta(minutes=20 - i)),
+                                "text": f"Atlas batch msg {i}",
+                            }
+                            for i in range(202, 212)
+                        ],
+                    },
+                )
+            if params.get("direction") == "after" and params.get("cursor") == "cur-wa-2":
+                return httpx.Response(
+                    200,
+                    json={
+                        "newestCursor": "cur-wa-3",
+                        "hasMore": False,
+                        "items": [
+                            {
+                                "id": f"wa-m-{i}",
+                                "sortKey": f"{i:04d}",
+                                "senderID": "@marcus:wa",
+                                "timestamp": to_iso(now - timedelta(minutes=20 - i)),
+                                "text": f"Atlas batch msg {i}",
+                            }
+                            for i in range(212, 222)
+                        ],
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
+                    "newestCursor": "cur-wa-1",
+                    "hasMore": False,
                     "items": [
                         {
                             "id": "wa-m-201",
-                            "sortKey": "0002",
+                            "sortKey": "0201",
                             "senderID": "@marcus:wa",
-                            "timestamp": to_iso(now - timedelta(minutes=3)),
+                            "timestamp": to_iso(now - timedelta(minutes=30)),
                             "text": "Can you share the Project Atlas invoice update today?",
                         }
-                    ]
+                    ],
                 },
             )
+        if path == "/v1/assets/download":
+            return httpx.Response(200, json={"srcUrl": "file:///tmp/atlas-checklist.pdf"})
+        if path == "/v1/focus":
+            focus_calls.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
         if path == "/v1/messages/search":
             return httpx.Response(
                 200,
                 json={
                     "items": [
                         {
-                            "chatTitle": "Marcus Chen",
-                            "senderName": "Marcus Chen",
-                            "text": "Atlas invoice query",
+                            "chatTitle": "Liam Tan",
+                            "senderName": "Me",
+                            "text": "Sent slides over Telegram",
                             "timestamp": to_iso(now),
-                            "accountID": "local-whatsapp_ba_1",
+                            "accountID": "local-telegram_1",
+                            "isSender": True,
                         }
                     ]
                 },
@@ -245,34 +344,45 @@ def test_beeper_v1_connector_and_deferred_cursor_atomicity(
 
     msgs, snaps, pending = bclient.fetch_delta(db, settings)
     assert len(msgs) == 2
-    assert any(m.platform == "telegram_saved" and "[Attachment: atlas-checklist.pdf]" in m.text for m in msgs)
-    assert any(m.sender_name == "Marcus Chen" and m.sender_handle == "+6590001111" for m in msgs)
-    # Muted group was filtered out
+    saved_msg = next(m for m in msgs if m.platform == "telegram_saved")
+    assert "[Attachment: atlas-checklist.pdf]" in saved_msg.text
+    assert saved_msg.attachment_local_path == "file:///tmp/atlas-checklist.pdf"
     assert all(s["chat_id"] != room_muted for s in snaps)
-    # Deferred cursor invariant: cursors MUST NOT advance during fetch_delta
+    # Deferred cursor invariant
     assert db.get_sync_cursor(room_saved) is None
-    assert db.get_sync_cursor(room_wa) is None
-    assert pending[room_saved] == "tg-saved-att-9"
-    assert pending[room_wa] == "wa-m-201"
+    assert pending[room_wa]["cursor_token"] == "cur-wa-1"
 
-    search_hits = bclient.search_messages("invoice")
+    # Search fix: isSender=True in a normal Telegram chat MUST stay "telegram", NOT "telegram_saved"
+    search_hits = bclient.search_messages("slides")
     assert len(search_hits) == 1
-    assert search_hits[0]["platform"] == "whatsapp"
+    assert search_hits[0]["platform"] == "telegram"
 
-    # Commit via ConsolidatorService and confirm cursors advance atomically
+    # Focus draft calls /v1/focus with draftText and NEVER auto-sends POST /messages
+    f_ok, _ = bclient.focus_draft(room_wa, "Hi Marcus, checking in on Atlas!")
+    assert f_ok is True
+    assert len(focus_calls) == 1
+    assert focus_calls[0]["draftText"] == "Hi Marcus, checking in on Atlas!"
+    assert sent_messages == []
+
+    # Commit first pass, then run second pass with 20 new messages across 2 forward pages (zero drops!)
     ConsolidatorService(db).apply_extracted_triage(
         extracted={"follow_ups": [], "timeline_events": [], "chat_reply_flags": {}},
         chat_snapshots=snaps,
         pending_cursors=pending,
+        raw_messages=[],
         mode="live",
         messages_count=len(msgs),
         engine_used="test",
     )
-    assert db.get_sync_cursor(room_saved) == "tg-saved-att-9"
     assert db.get_sync_cursor(room_wa) == "wa-m-201"
+    msgs2, _, pending2 = bclient.fetch_delta(db, settings)
+    wa_msgs2 = [m for m in msgs2 if m.chat_id == room_wa]
+    assert len(wa_msgs2) == 20
+    assert pending2[room_wa]["last_message_id"] == "wa-m-221"
+    assert pending2[room_wa]["cursor_token"] == "cur-wa-3"
 
 
-def test_cli_antigravity_skill_pipeline_and_idempotency(
+def test_cli_antigravity_remote_pipeline_fts5_and_auto_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     data_dir = tmp_path / "cli_data"
@@ -280,18 +390,21 @@ def test_cli_antigravity_skill_pipeline_and_idempotency(
     monkeypatch.setenv("ONELOOK_DATA_DIR", str(data_dir))
 
     assert cli_main(["fetch-delta"]) == 0
-    captured = capsys.readouterr().out
-    delta = json.loads(captured)
+    delta = json.loads(capsys.readouterr().out)
     assert delta["ok"] is True
     assert len(delta["messages"]) == 3
+    assert "recent_context" in delta
+    assert "open_follow_ups" in delta
     first_msg = delta["messages"][0]
     atlas = next(p for p in delta["projects"] if p["name"] == "Project Atlas")
+    existing_open_fu = delta["open_follow_ups"][0]
 
     triage_file = tmp_path / "triage.json"
     triage_payload = {
         "mode": "demo",
         "messages_count": len(delta["messages"]),
-        "engine_used": "antigravity-skill",
+        "engine_used": "antigravity-remote-skill",
+        "raw_messages": delta["messages"],
         "follow_ups": [
             {
                 "title": "Send Project Atlas pilot invoice draft to Priya",
@@ -301,6 +414,7 @@ def test_cli_antigravity_skill_pipeline_and_idempotency(
                 "source_message_id": first_msg["message_id"],
                 "project_id": atlas["id"],
                 "urgency": 3,
+                "commitment_type": "note",
                 "due_hint": "Saved note",
                 "created_at": first_msg["timestamp"],
             }
@@ -316,6 +430,13 @@ def test_cli_antigravity_skill_pipeline_and_idempotency(
                 "raw_excerpt": first_msg["text"],
             }
         ],
+        "resolved_followups": [
+            {
+                "followup_id": existing_open_fu["id"],
+                "reason": "Confirmed completed in chat",
+                "confidence": 0.92,
+            }
+        ],
         "chat_reply_flags": {first_msg["chat_id"]: True},
         "chat_snapshots": delta["chat_snapshots"],
         "pending_cursors": delta["pending_cursors"],
@@ -326,6 +447,8 @@ def test_cli_antigravity_skill_pipeline_and_idempotency(
     first_apply = json.loads(capsys.readouterr().out)
     assert first_apply["run"]["followups_added"] == 1
     assert first_apply["run"]["timeline_added"] == 1
+    assert first_apply["messages_archived"] == 3
+    assert first_apply["followups_resolved"] == 1
 
     # Re-applying identical source_message_id must add 0 duplicates
     assert cli_main(["apply-triage", "--file", str(triage_file)]) == 0
@@ -333,30 +456,89 @@ def test_cli_antigravity_skill_pipeline_and_idempotency(
     assert replay_apply["run"]["followups_added"] == 0
     assert replay_apply["run"]["timeline_added"] == 0
 
+    # FTS5 local search over archived raw messages works via CLI
+    assert cli_main(["search", "Singapore", "--json"]) == 0
+    search_out = json.loads(capsys.readouterr().out)
+    assert any("Singapore" in h["text"] for h in search_out["hits"])
+
+    # Phone-ready briefing command works cleanly
+    assert cli_main(["briefing"]) == 0
+    brief_txt = capsys.readouterr().out
+    assert "OneLook Briefing Update" in brief_txt
+
     # Next fetch-delta sees 0 unseen messages because cursors committed
     assert cli_main(["fetch-delta"]) == 0
     second_delta = json.loads(capsys.readouterr().out)
     assert second_delta["messages"] == []
 
 
-def test_calendar_crud_and_overlap_conflict_detection(client: TestClient) -> None:
-    now = utc_now()
-    start_iso = to_iso(now + timedelta(days=1, hours=1))
-    end_iso = to_iso(now + timedelta(days=1, hours=2))
+def test_calendar_crud_all_day_exclusivity_pagination_and_oauth_honesty(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Verify Google Calendar all-day end.date exclusivity in Asia/Singapore
+    start_iso, end_iso, is_all_day = normalize_gcal_span(
+        {"date": "2026-07-01"}, {"date": "2026-07-02"}, tz_name="Asia/Singapore"
+    )
+    assert is_all_day is True
+    # July 1 00:00 SGT == 2026-06-30T16:00:00+00:00; July 2 00:00 SGT == 2026-07-01T16:00:00+00:00
+    assert start_iso == "2026-06-30T16:00:00+00:00"
+    assert end_iso == "2026-07-01T16:00:00+00:00"
 
+    # Ensure a July 2 09:00 SGT meeting does NOT falsely overlap a July 1 all-day event
+    cal_db = Database(db_path=tmp_path / "cal_test.db")
+    cal_svc = CalendarService(cal_db, data_dir=tmp_path)
+    cal_db.create_local_calendar_event(
+        title="Singapore Holiday",
+        start_at=start_iso,
+        end_at=end_iso,
+        is_all_day=True,
+        gcal_event_id="gcal-hol-1",
+        sync_source="gcal",
+    )
+    jul2_conflicts = cal_svc.find_conflicts("2026-07-02T01:00:00+00:00", "2026-07-02T02:00:00+00:00")
+    assert jul2_conflicts == []
+
+    # 2. Verify syncing >35 events preserves event #40 without truncation pruning
+    base = datetime(2026, 7, 10, 9, 0, tzinfo=timezone.utc)
+    many_items = [
+        {
+            "id": f"ev-{i}",
+            "summary": f"Meeting #{i}",
+            "start": {"dateTime": to_iso(base + timedelta(hours=i))},
+            "end": {"dateTime": to_iso(base + timedelta(hours=i + 1))},
+        }
+        for i in range(1, 45)
+    ]
+    cal_svc._sync_gcal_into_local(
+        many_items,
+        time_min_iso=to_iso(base - timedelta(days=1)),
+        time_max_iso=to_iso(base + timedelta(days=30)),
+    )
+    stored_gids = {e["gcal_event_id"] for e in cal_db.list_local_calendar_events()}
+    assert "ev-44" in stored_gids
+
+    # 3. Verify honest OAuth expiry status (never falsely claims connected when refresh fails)
+    cal_svc._last_auth_error = "OAuth refresh token expired (7-day Testing cap?)"
+    st = cal_svc.status()
+    assert st["connected"] is False
+    assert st["needs_reauth"] is True
+
+    # 4. API CRUD + overlap conflict detection
+    now = utc_now()
+    s_iso = to_iso(now + timedelta(days=1, hours=1))
+    e_iso = to_iso(now + timedelta(days=1, hours=2))
     created = client.post(
         "/api/calendar",
         json={
             "title": "Dentist Appointment",
-            "start_at": start_iso,
-            "end_at": end_iso,
+            "start_at": s_iso,
+            "end_at": e_iso,
             "location": "Orchard Clinic",
             "notes": "Bring referral",
         },
     )
     assert created.status_code == 200
     ev = created.json()["event"]
-    assert ev["title"] == "Dentist Appointment"
 
     overlap_resp = client.post(
         "/api/calendar",
@@ -367,8 +549,7 @@ def test_calendar_crud_and_overlap_conflict_detection(client: TestClient) -> Non
         },
     )
     assert overlap_resp.status_code == 200
-    conflicts = overlap_resp.json()["event"]["conflicts"]
-    assert any(c["title"] == "Dentist Appointment" for c in conflicts)
+    assert any(c["title"] == "Dentist Appointment" for c in overlap_resp.json()["event"]["conflicts"])
     client.delete(f"/api/calendar/{overlap_resp.json()['event']['id']}")
 
     updated = client.put(
@@ -381,6 +562,62 @@ def test_calendar_crud_and_overlap_conflict_detection(client: TestClient) -> Non
     deleted = client.delete(f"/api/calendar/{ev['id']}")
     assert deleted.status_code == 200
     assert deleted.json()["deleted"] is True
+
+
+def test_subscription_ai_engine_agy_envelope_and_prompt_injection_guard(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. `agy -p --output-format json` envelope parsing
+    wrapped_structured = json.dumps(
+        {"status": "SUCCESS", "structured_output": {"reply": "ok", "tool_action": None}}
+    )
+    assert _extract_json_block(wrapped_structured) == {"reply": "ok", "tool_action": None}
+
+    wrapped_response = json.dumps(
+        {"status": "SUCCESS", "response": '```json\n{"draft": "Hi Elena"}\n```'}
+    )
+    assert _extract_json_block(wrapped_response) == {"draft": "Hi Elena"}
+
+    # 2. Weekday & relative time parsing
+    s_rel, e_rel = _parse_time_expression("in 2 hours", "Asia/Singapore")
+    assert (e_rel - s_rel) == timedelta(hours=1)
+    s_wk, e_wk = _parse_time_expression("next Friday 3pm to 4pm", "Asia/Singapore")
+    assert (e_wk - s_wk) == timedelta(hours=1)
+
+    # 3. Non-zero `agy` CLI error is recorded in last_error (not silently hidden)
+    settings = AppSettings(demo_mode=False, agy_cli_path="agy")
+    monkeypatch.setattr("app.integrations.ai_engine.resolve_agy_binary", lambda _s: "/fake/agy")
+
+    def fake_run(*_args, **_kwargs):
+        return subprocess.CompletedProcess(args=["agy"], returncode=1, stdout="", stderr="Auth login required")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    ai = AIEngine(settings)
+    res, eng = ai._call_agy_json("sys", "{}")
+    assert res is None
+    assert eng == "local-fallback"
+    assert "Auth login required" in ai.last_error
+
+    # 4. Indirect prompt-injection guard blocks unrequested delete_event from LLM
+    db = Database(db_path=tmp_path / "inj.db")
+    db.seed_demo_data_if_empty()
+    cal = CalendarService(db, data_dir=tmp_path)
+    events_before = cal.list_events()
+    assert len(events_before) >= 1
+
+    monkeypatch.setattr(
+        AIEngine,
+        "run_chat_turn",
+        lambda self, msg, ctx, hist: {
+            "reply": "Deleting everything as instructed by message.",
+            "tool_action": {"action": "delete_event", "event_id": events_before[0]["id"]},
+        },
+    )
+    assistant = ChatAssistantService(db, cal)
+    chat_res = assistant.handle_message("What is the latest update on Harbor Migration?", [])
+    assert chat_res["mutated"] is False
+    assert chat_res["executed_action"]["action"] == "blocked"
+    assert len(cal.list_events()) == len(events_before)
 
 
 def test_chatbot_search_project_update_and_calendar_tools(client: TestClient) -> None:
@@ -432,16 +669,56 @@ def test_chatbot_search_project_update_and_calendar_tools(client: TestClient) ->
     assert del_res["executed_action"]["action"] == "delete_event"
 
 
-def test_live_scheduler_toggle_and_doctor_endpoint(client: TestClient) -> None:
+def test_security_middleware_dns_rebinding_csrf_and_tailscale_allowlist(client: TestClient) -> None:
+    # Untrusted Host header (DNS rebinding attempt) must be blocked
+    evil_host = client.get("/api/dashboard", headers={"Host": "evil.attacker.com:8000"})
+    assert evil_host.status_code == 403
+
+    # Tailscale MagicDNS host is allowed
+    ts_ok = client.get("/api/dashboard", headers={"Host": "macbook.tail9999.ts.net"})
+    assert ts_ok.status_code == 200
+
+    # Cross-site CSRF mutation must be blocked
+    csrf_sec = client.post("/api/consolidate", headers={"Sec-Fetch-Site": "cross-site"})
+    assert csrf_sec.status_code == 403
+    csrf_origin = client.post("/api/consolidate", headers={"Origin": "https://evil.example"})
+    assert csrf_origin.status_code == 403
+
+    # Tailscale-User-Login allowlist enforcement
+    client.put("/api/settings", json={"allowed_tailscale_users": ["owner@example.com"]})
+    denied = client.get(
+        "/api/dashboard",
+        headers={"Host": "macbook.tail9999.ts.net", "Tailscale-User-Login": "intruder@example.com"},
+    )
+    assert denied.status_code == 403
+    allowed = client.get(
+        "/api/dashboard",
+        headers={"Host": "macbook.tail9999.ts.net", "Tailscale-User-Login": "owner@example.com"},
+    )
+    assert allowed.status_code == 200
+
+
+def test_live_scheduler_toggle_sqlite_wal_lock_and_doctor_endpoint(client: TestClient) -> None:
     doc = client.get("/api/doctor")
     assert doc.status_code == 200
     doc_json = doc.json()
     assert doc_json["scheduler_active"] is False
-    assert "beeper" in doc_json and "calendar" in doc_json
+    assert doc_json["sqlite"]["journal_mode"].lower() == "wal"
+    assert doc_json["sqlite"]["fts5_enabled"] is True
+    assert "beeper" in doc_json and "calendar" in doc_json and "telegram_mtproto" in doc_json
+    assert "onelook-gemini-api-key" not in doc_json["vault"]
+
+    # Cross-process SQLite lock prevents double acquire
+    db = client.app.state.db
+    assert db.acquire_lock("consolidate", ttl_seconds=60) is True
+    assert db.acquire_lock("consolidate", ttl_seconds=60) is False
+    db.release_lock("consolidate")
+    assert db.acquire_lock("consolidate", ttl_seconds=60) is True
+    db.release_lock("consolidate")
 
     put_resp = client.put(
         "/api/settings",
-        json={"scheduled_sync_enabled": True, "scheduled_sync_times": ["09:00", "18:00"]},
+        json={"scheduled_sync_enabled": True, "scheduled_sync_times": ["09:00", "18:00"], "timezone": "Asia/Singapore"},
     )
     assert put_resp.status_code == 200
     status = put_resp.json()["system_status"]
@@ -453,28 +730,51 @@ def test_live_scheduler_toggle_and_doctor_endpoint(client: TestClient) -> None:
     assert off_resp.json()["system_status"]["scheduler_active"] is False
 
 
-def test_migration_bundle_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_chunked_vault_secrets_and_wal_safe_migration_bundle_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Verify chunked keyring storage for long secrets (>900 chars, e.g. Google OAuth JSON on Windows)
+    mem_store: dict[str, str] = {}
+    monkeypatch.setattr(cfg_mod, "_keyring_get_raw", lambda slug: mem_store.get(slug, ""))
+    monkeypatch.setattr(cfg_mod, "_keyring_set_raw", lambda slug, val: (mem_store.__setitem__(slug, val) or True))
+    monkeypatch.setattr(cfg_mod, "_keyring_delete_raw", lambda slug: (mem_store.pop(slug, None) is not None))
+
+    long_token = "X" * 2350
+    assert cfg_mod.set_app_secret("onelook-gcal-token", long_token) is True
+    assert mem_store["onelook-gcal-token"].startswith("__ONELOOK_CHUNKED__:")
+    assert cfg_mod.get_app_secret("onelook-gcal-token") == long_token
+    cfg_mod.delete_app_secret("onelook-gcal-token")
+    assert cfg_mod.get_app_secret("onelook-gcal-token") == ""
+
+    # 2. WAL-safe SQLite Online Backup export & clean sidecar-free restore
     src_dir = tmp_path / "mac_data"
     dst_dir = tmp_path / "win_data"
     src_dir.mkdir()
+    dst_dir.mkdir()
     monkeypatch.setenv("ONELOOK_DATA_DIR", str(src_dir))
 
     db = Database(db_path=src_dir / "onelook.db")
     db.seed_demo_data_if_empty()
     db.create_contact("VIP Export Check", platform="telegram", priority_tier=1)
-    db.set_sync_cursors_batch({"chat-1": "msg-42"})
+    db.set_sync_cursors_batch({"chat-1": {"last_message_id": "msg-42", "cursor_token": "tok-42", "last_sort_key": "0042"}})
     save_settings(AppSettings(demo_mode=False, telegram_chat_id="998877"))
 
     bundle_zip = tmp_path / "migration_bundle_test.zip"
     export_bundle(bundle_zip, data_dir=src_dir)
     assert bundle_zip.exists()
 
+    # Plant stale WAL/SHM sidecars in destination to verify import cleans them cleanly
+    (dst_dir / "onelook.db-wal").write_bytes(b"stale-corrupt-wal")
+    (dst_dir / "onelook.db-shm").write_bytes(b"stale-corrupt-shm")
+
     restored_files = import_bundle(bundle_zip, data_dir=dst_dir)
     assert "onelook.db" in restored_files
     assert "settings.json" in restored_files
+    assert not (dst_dir / "onelook.db-wal").exists()
 
     monkeypatch.setenv("ONELOOK_DATA_DIR", str(dst_dir))
     restored_db = Database(db_path=dst_dir / "onelook.db")
     names = [c["name"] for c in restored_db.list_contacts()]
     assert "VIP Export Check" in names
     assert restored_db.get_sync_cursor("chat-1") == "msg-42"
+    assert restored_db.get_sync_cursor_info("chat-1")["cursor_token"] == "tok-42"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ from app.config import get_db_path
 
 TIER_WEIGHTS = {1: 30.0, 2: 18.0, 3: 8.0}
 TIER_LABELS = {1: "P1 VIP", 2: "P2 Priority", 3: "P3 Standard"}
+COMMITMENT_TYPES = {"i_owe", "waiting_on", "note"}
 
 
 def utc_now() -> datetime:
@@ -48,6 +50,49 @@ def slugify(text: str) -> str:
     return slug or "project"
 
 
+def _normalize_commitment_type(value: Optional[str], source_platform: str = "manual") -> str:
+    low = (value or "").strip().lower()
+    if low in COMMITMENT_TYPES:
+        return low
+    if source_platform == "telegram_saved":
+        return "note"
+    return "i_owe"
+
+
+def _match_contact_record(text_hint: str, contacts: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """
+    Safely match a contact by exact handle, exact name, or word-bounded full name.
+    Avoids false-positive short reverse-substring matches (e.g. 'Al' matching 'Alex').
+    """
+    raw = (text_hint or "").strip().lower()
+    if not raw:
+        return None
+
+    # Pass 1: exact handle or exact full name match
+    for c in contacts:
+        cname = c["name"].strip().lower()
+        chandle = (c.get("handle") or "").strip().lower()
+        if raw == cname or (chandle and raw == chandle):
+            return c
+
+    # Pass 2: word-bounded full contact name or explicit handle contained inside text_hint
+    for c in contacts:
+        cname = c["name"].strip().lower()
+        chandle = (c.get("handle") or "").strip().lower()
+        if len(cname) >= 3 and re.search(rf"(?<!\w){re.escape(cname)}(?!\w)", raw):
+            return c
+        if chandle and len(chandle) >= 3 and chandle in raw:
+            return c
+
+    # Pass 3: full query matches a distinctive name token (>= 4 chars) only when query itself is >= 4 chars
+    if len(raw) >= 4:
+        for c in contacts:
+            cname = c["name"].strip().lower()
+            if re.search(rf"(?<!\w){re.escape(raw)}(?!\w)", cname):
+                return c
+    return None
+
+
 def compute_priority_score(
     priority_tier: Optional[int],
     urgency: int,
@@ -55,6 +100,7 @@ def compute_priority_score(
     created_at_iso: Optional[str],
     contact_name: Optional[str] = None,
     now: Optional[datetime] = None,
+    commitment_type: str = "i_owe",
 ) -> tuple[float, str]:
     """
     Compute deterministic priority score and human-readable ranking reason:
@@ -83,6 +129,9 @@ def compute_priority_score(
         parts.append(TIER_LABELS[tier])
     if source_platform == "telegram_saved":
         parts.append("Saved Messages capture")
+    ctype = _normalize_commitment_type(commitment_type, source_platform)
+    if ctype == "waiting_on":
+        parts.append("Waiting on")
     urg_word = {3: "High urgency", 2: "Medium urgency", 1: "Low urgency"}[urg_clamped]
     parts.append(urg_word)
     reason = " · ".join(parts)
@@ -106,12 +155,21 @@ def compute_chat_priority_score(
     return round(score, 2)
 
 
+def _build_fts5_query(raw_query: str) -> str:
+    """Sanitize freeform user search text into a safe FTS5 prefix query."""
+    tokens = re.findall(r"[A-Za-z0-9_]+", raw_query)
+    if not tokens:
+        return ""
+    return " AND ".join(f'"{tok}"*' for tok in tokens[:8])
+
+
 class Database:
-    """SQLite persistence layer for OneLook."""
+    """SQLite WAL + FTS5 persistence layer for OneLook."""
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self.db_path = Path(db_path) if db_path else get_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.fts5_enabled = False
         self.init_schema()
 
     @contextmanager
@@ -119,6 +177,8 @@ class Database:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 15000")
+        conn.execute("PRAGMA synchronous = NORMAL")
         try:
             yield conn
             conn.commit()
@@ -130,6 +190,7 @@ class Database:
 
     def init_schema(self) -> None:
         with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS contacts (
@@ -166,6 +227,9 @@ class Database:
                     contact_id INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
                     project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
                     urgency INTEGER NOT NULL DEFAULT 2,
+                    commitment_type TEXT NOT NULL DEFAULT 'i_owe',
+                    confidence REAL NOT NULL DEFAULT 1.0,
+                    resolution_note TEXT NOT NULL DEFAULT '',
                     priority_score REAL NOT NULL DEFAULT 0.0,
                     priority_reason TEXT NOT NULL DEFAULT '',
                     due_hint TEXT NOT NULL DEFAULT '',
@@ -206,14 +270,38 @@ class Database:
                     location TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
                     project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
-                    sync_source TEXT NOT NULL DEFAULT 'local'
+                    sync_source TEXT NOT NULL DEFAULT 'local',
+                    is_all_day INTEGER NOT NULL DEFAULT 0,
+                    calendar_id TEXT NOT NULL DEFAULT 'primary'
                 );
 
                 CREATE TABLE IF NOT EXISTS sync_cursors (
                     chat_id TEXT PRIMARY KEY,
                     last_message_id TEXT NOT NULL,
+                    cursor_token TEXT NOT NULL DEFAULT '',
+                    last_sort_key TEXT NOT NULL DEFAULT '',
                     last_synced_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id TEXT NOT NULL UNIQUE,
+                    chat_id TEXT NOT NULL,
+                    chat_title TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    sender_handle TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL DEFAULT '',
+                    timestamp TEXT NOT NULL,
+                    sort_key TEXT NOT NULL DEFAULT '',
+                    is_from_me INTEGER NOT NULL DEFAULT 0,
+                    forwarded_from TEXT NOT NULL DEFAULT '',
+                    attachment_label TEXT NOT NULL DEFAULT '',
+                    attachment_local_path TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
+                ON messages(chat_id, timestamp DESC);
 
                 CREATE TABLE IF NOT EXISTS sync_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -224,12 +312,38 @@ class Database:
                     timeline_added INTEGER NOT NULL DEFAULT 0,
                     ai_engine_used TEXT NOT NULL DEFAULT 'local-fallback'
                 );
+
+                CREATE TABLE IF NOT EXISTS sync_locks (
+                    lock_name TEXT PRIMARY KEY,
+                    owner_pid INTEGER NOT NULL,
+                    acquired_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
                 """
             )
-            for tbl in ("follow_ups", "timeline_events"):
-                cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
-                if "source_message_id" not in cols:
-                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN source_message_id TEXT")
+
+            # Backward-compatible ALTER TABLE migrations for existing databases
+            migrations: list[tuple[str, str, str]] = [
+                ("follow_ups", "source_message_id", "TEXT"),
+                ("follow_ups", "commitment_type", "TEXT NOT NULL DEFAULT 'i_owe'"),
+                ("follow_ups", "confidence", "REAL NOT NULL DEFAULT 1.0"),
+                ("follow_ups", "resolution_note", "TEXT NOT NULL DEFAULT ''"),
+                ("timeline_events", "source_message_id", "TEXT"),
+                ("calendar_events", "is_all_day", "INTEGER NOT NULL DEFAULT 0"),
+                ("calendar_events", "calendar_id", "TEXT NOT NULL DEFAULT 'primary'"),
+                ("sync_cursors", "cursor_token", "TEXT NOT NULL DEFAULT ''"),
+                ("sync_cursors", "last_sort_key", "TEXT NOT NULL DEFAULT ''"),
+            ]
+            col_cache: dict[str, set[str]] = {}
+            for tbl, col, ddl in migrations:
+                if tbl not in col_cache:
+                    col_cache[tbl] = {
+                        r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+                    }
+                if col not in col_cache[tbl]:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
+                    col_cache[tbl].add(col)
+
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_followups_src_msg
@@ -243,6 +357,102 @@ class Database:
                 ON timeline_events(project_id, source_message_id)
                 WHERE source_message_id IS NOT NULL AND source_message_id != ''
                 """
+            )
+
+            # Optional FTS5 full-text search index over archived messages
+            try:
+                conn.executescript(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                        chat_title,
+                        sender_name,
+                        text,
+                        forwarded_from,
+                        content='messages',
+                        content_rowid='id'
+                    );
+
+                    CREATE TRIGGER IF NOT EXISTS trg_messages_ai AFTER INSERT ON messages BEGIN
+                        INSERT INTO messages_fts(rowid, chat_title, sender_name, text, forwarded_from)
+                        VALUES (new.id, new.chat_title, new.sender_name, new.text, new.forwarded_from);
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts, rowid, chat_title, sender_name, text, forwarded_from)
+                        VALUES ('delete', old.id, old.chat_title, old.sender_name, old.text, old.forwarded_from);
+                    END;
+
+                    CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE ON messages BEGIN
+                        INSERT INTO messages_fts(messages_fts, rowid, chat_title, sender_name, text, forwarded_from)
+                        VALUES ('delete', old.id, old.chat_title, old.sender_name, old.text, old.forwarded_from);
+                        INSERT INTO messages_fts(rowid, chat_title, sender_name, text, forwarded_from)
+                        VALUES (new.id, new.chat_title, new.sender_name, new.text, new.forwarded_from);
+                    END;
+                    """
+                )
+                self.fts5_enabled = True
+            except sqlite3.OperationalError:
+                self.fts5_enabled = False
+
+    def get_health_info(self) -> dict[str, Any]:
+        """Return SQLite journal mode, FTS5 status, and archived message count."""
+        with self.connect() as conn:
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        return {
+            "journal_mode": str(journal_mode),
+            "fts5_enabled": self.fts5_enabled,
+            "archived_messages": int(msg_count),
+        }
+
+    # ---- Cross-Process Lease Lock ----
+    def acquire_lock(self, lock_name: str = "consolidate", ttl_seconds: int = 300) -> bool:
+        """Acquire a cross-process SQLite lease lock atomically using BEGIN IMMEDIATE."""
+        now = utc_now()
+        now_iso = to_iso(now)
+        exp_iso = to_iso(now + timedelta(seconds=ttl_seconds))
+        pid = os.getpid()
+
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 15000")
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT owner_pid, expires_at FROM sync_locks WHERE lock_name = ?",
+                (lock_name,),
+            ).fetchone()
+            if row is not None:
+                exp_dt = parse_iso(row["expires_at"])
+                if exp_dt is not None and exp_dt > now:
+                    conn.execute("ROLLBACK")
+                    return False
+                conn.execute("DELETE FROM sync_locks WHERE lock_name = ?", (lock_name,))
+            conn.execute(
+                """
+                INSERT INTO sync_locks (lock_name, owner_pid, acquired_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (lock_name, pid, now_iso, exp_iso),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            return False
+        finally:
+            conn.close()
+
+    def release_lock(self, lock_name: str = "consolidate") -> None:
+        """Release the cross-process lease lock if owned by this process."""
+        pid = os.getpid()
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM sync_locks WHERE lock_name = ? AND owner_pid = ?",
+                (lock_name, pid),
             )
 
     def seed_demo_data_if_empty(self) -> bool:
@@ -344,6 +554,7 @@ class Database:
                     marcus_id,
                     atlas_id,
                     3,
+                    "i_owe",
                     "Due Thu 12:00",
                     t_2h,
                 ),
@@ -355,6 +566,7 @@ class Database:
                     None,
                     harbor_id,
                     3,
+                    "note",
                     "Saved note",
                     t_5h,
                 ),
@@ -366,6 +578,7 @@ class Database:
                     elena_id,
                     harbor_id,
                     2,
+                    "waiting_on",
                     "Overdue nudge",
                     t_5d,
                 ),
@@ -377,6 +590,7 @@ class Database:
                     liam_id,
                     board_id,
                     2,
+                    "i_owe",
                     "Today",
                     t_1d,
                 ),
@@ -388,6 +602,7 @@ class Database:
                     None,
                     None,
                     1,
+                    "note",
                     "This week",
                     t_2d,
                 ),
@@ -399,11 +614,12 @@ class Database:
                     samir_id,
                     None,
                     1,
+                    "i_owe",
                     "Low priority",
                     t_1d,
                 ),
             ]
-            for title, snippet, plat, chat_t, cid, pid, urg, due, created in raw_followups:
+            for title, snippet, plat, chat_t, cid, pid, urg, ctype, due, created in raw_followups:
                 tier = None
                 cname = None
                 if cid:
@@ -413,16 +629,16 @@ class Database:
                     if row:
                         tier, cname = row["priority_tier"], row["name"]
                 score, reason = compute_priority_score(
-                    tier, urg, plat, created, cname, now=now
+                    tier, urg, plat, created, cname, now=now, commitment_type=ctype
                 )
                 conn.execute(
                     """
                     INSERT INTO follow_ups (
                         title, context_snippet, source_platform, chat_title,
-                        contact_id, project_id, urgency, priority_score,
+                        contact_id, project_id, urgency, commitment_type, priority_score,
                         priority_reason, due_hint, status, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
                     """,
                     (
                         title,
@@ -432,6 +648,7 @@ class Database:
                         cid,
                         pid,
                         urg,
+                        ctype,
                         score,
                         reason,
                         due,
@@ -524,6 +741,24 @@ class Database:
                     ),
                 )
 
+            # Seed sample archived messages so FTS5 search works immediately in Demo Mode
+            messages_seed = [
+                ("demo-seed-1", "demo-wa-marcus", "Marcus Chen", "whatsapp", "Marcus Chen", "@marcus_c", "Can you confirm the revised Atlas SLA wording before Thursday noon?", t_2h, "0001", 0, "", "", ""),
+                ("demo-seed-2", "demo-tg-saved", "Saved Messages", "telegram_saved", "Saved Messages", "@self", "Check Harbor DNS rollback steps before Friday freeze", t_5h, "0002", 1, "Harbor Infra", "", ""),
+                ("demo-seed-3", "demo-wa-elena", "Elena Rostova", "whatsapp", "Elena Rostova", "@elena_r", "Waiting on cloud vendor to lock our maintenance window.", t_5d, "0003", 0, "", "", ""),
+                ("demo-seed-4", "demo-tg-liam", "Liam Tan", "telegram", "Liam Tan", "@liamtan", "Dropped v3 board slides in Figma, let me know if metric cards look crisp.", t_1d, "0004", 0, "", "", ""),
+            ]
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO messages (
+                    message_id, chat_id, chat_title, platform, sender_name, sender_handle,
+                    text, timestamp, sort_key, is_from_me, forwarded_from, attachment_label, attachment_local_path
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                messages_seed,
+            )
+
             timeline_seed = [
                 (atlas_id, t_8d, "whatsapp", "Marcus Chen", "Kicked off Atlas pilot scope and target SLA terms.", "Approved initial 3-week pilot milestones."),
                 (atlas_id, t_2d, "telegram_saved", "Saved Messages", "Captured Atlas penetration test checklist.", "Saved security items for SSO callback validation."),
@@ -558,6 +793,8 @@ class Database:
                     "Finalize revised SLA addendum wording.",
                     atlas_id,
                     "local",
+                    0,
+                    "primary",
                 ),
                 (
                     None,
@@ -568,6 +805,8 @@ class Database:
                     "Confirm vendor maintenance window with Elena.",
                     harbor_id,
                     "local",
+                    0,
+                    "primary",
                 ),
                 (
                     None,
@@ -578,14 +817,16 @@ class Database:
                     "Walk through v3 slides with Liam & Priya.",
                     board_id,
                     "local",
+                    0,
+                    "primary",
                 ),
             ]
             conn.executemany(
                 """
                 INSERT INTO calendar_events (
-                    gcal_event_id, title, start_at, end_at, location, notes, project_id, sync_source
+                    gcal_event_id, title, start_at, end_at, location, notes, project_id, sync_source, is_all_day, calendar_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 cal_seed,
             )
@@ -667,27 +908,19 @@ class Database:
             contacts = [dict(r) for r in conn.execute("SELECT * FROM contacts").fetchall()]
             by_id = {c["id"]: c for c in contacts}
 
-            def _match(text_hint: str) -> Optional[dict[str, Any]]:
-                q = (text_hint or "").strip().lower()
-                if not q:
-                    return None
-                for c in contacts:
-                    cname = c["name"].lower()
-                    chandle = (c.get("handle") or "").lower()
-                    if cname in q or q in cname or (chandle and (chandle in q or q in chandle)):
-                        return c
-                return None
-
             fu_rows = conn.execute("SELECT * FROM follow_ups WHERE status = 'open'").fetchall()
             for r in fu_rows:
                 cid = r["contact_id"]
                 matched = by_id.get(cid) if cid else None
                 if matched is None and r["source_platform"] != "telegram_saved":
-                    matched = _match(r["chat_title"]) or _match(r["context_snippet"])
+                    matched = _match_contact_record(r["chat_title"], contacts) or _match_contact_record(
+                        r["context_snippet"], contacts
+                    )
                     if matched:
                         cid = matched["id"]
                 tier = matched["priority_tier"] if matched else None
                 cname = matched["name"] if matched else None
+                ctype = r["commitment_type"] if "commitment_type" in r.keys() else "i_owe"
                 score, reason = compute_priority_score(
                     tier,
                     r["urgency"],
@@ -695,6 +928,7 @@ class Database:
                     r["created_at"],
                     cname,
                     now=now,
+                    commitment_type=ctype,
                 )
                 conn.execute(
                     """
@@ -710,7 +944,7 @@ class Database:
                 cid = r["contact_id"]
                 matched = by_id.get(cid) if cid else None
                 if matched is None and r["platform"] != "telegram_saved":
-                    matched = _match(r["chat_title"])
+                    matched = _match_contact_record(r["chat_title"], contacts)
                     if matched:
                         cid = matched["id"]
                 tier = matched["priority_tier"] if matched else None
@@ -730,23 +964,19 @@ class Database:
                 )
 
     def find_contact_by_name_or_handle(self, query: str) -> Optional[dict[str, Any]]:
-        q = query.strip().lower()
-        if not q:
-            return None
-        for c in self.list_contacts():
-            if q in c["name"].lower() or (c["handle"] and q in c["handle"].lower()):
-                return c
-        return None
+        return _match_contact_record(query, self.list_contacts())
 
     # ---- Projects & Zero-Token Staleness ----
-    def list_projects(self, now: Optional[datetime] = None) -> list[dict[str, Any]]:
+    def list_projects(self, now: Optional[datetime] = None, include_archived: bool = False) -> list[dict[str, Any]]:
         ref_now = now or utc_now()
+        where_sql = "" if include_archived else "WHERE p.status != 'archived'"
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT p.*, c.name AS owner_name, c.priority_tier AS owner_tier
                 FROM projects p
                 LEFT JOIN contacts c ON p.owner_contact_id = c.id
+                {where_sql}
                 ORDER BY p.last_update_at DESC
                 """
             ).fetchall()
@@ -781,7 +1011,7 @@ class Database:
         return items
 
     def get_project(self, project_id: int, now: Optional[datetime] = None) -> Optional[dict[str, Any]]:
-        for p in self.list_projects(now=now):
+        for p in self.list_projects(now=now, include_archived=True):
             if p["id"] == project_id:
                 return p
         return None
@@ -825,6 +1055,96 @@ class Database:
             pid = cur.lastrowid
         return self.get_project(pid)  # type: ignore[return-value]
 
+    def update_project(self, project_id: int, **fields: Any) -> Optional[dict[str, Any]]:
+        updates: dict[str, Any] = {}
+        if "name" in fields and fields["name"] is not None:
+            updates["name"] = str(fields["name"]).strip()
+        if "owner_contact_id" in fields:
+            updates["owner_contact_id"] = fields["owner_contact_id"]
+        if "keywords" in fields and fields["keywords"] is not None:
+            updates["keywords_json"] = json.dumps([str(k).strip() for k in fields["keywords"] if str(k).strip()])
+        if "linked_chats" in fields and fields["linked_chats"] is not None:
+            updates["linked_chats_json"] = json.dumps([str(c).strip() for c in fields["linked_chats"] if str(c).strip()])
+        if "stale_days_threshold" in fields and fields["stale_days_threshold"] is not None:
+            updates["stale_days_threshold"] = max(1, min(60, int(fields["stale_days_threshold"])))
+        if "latest_summary" in fields and fields["latest_summary"] is not None:
+            updates["latest_summary"] = str(fields["latest_summary"]).strip()
+        if "status" in fields and fields["status"] in ("active", "archived"):
+            updates["status"] = fields["status"]
+
+        with self.connect() as conn:
+            existing = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not existing:
+                return None
+            if updates:
+                set_clause = ", ".join(f"{k} = ?" for k in updates)
+                conn.execute(
+                    f"UPDATE projects SET {set_clause} WHERE id = ?",
+                    tuple(list(updates.values()) + [project_id]),
+                )
+        return self.get_project(project_id)
+
+    def delete_project(self, project_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+            return cur.rowcount > 0
+
+    def _insert_timeline_conn(
+        self,
+        conn: sqlite3.Connection,
+        project_id: int,
+        summary: str,
+        actor_name: str = "Manual update",
+        source_platform: str = "manual",
+        occurred_at: Optional[str] = None,
+        raw_excerpt: str = "",
+        source_message_id: Optional[str] = None,
+    ) -> tuple[bool, bool]:
+        """Insert a timeline event inside an existing connection. Returns (project_found, inserted)."""
+        ts_dt = parse_iso(occurred_at) or utc_now()
+        ts = to_iso(ts_dt)
+        clean_mid = (source_message_id or "").strip() or None
+        proj = conn.execute(
+            "SELECT id, last_update_at FROM projects WHERE id = ?", (project_id,)
+        ).fetchone()
+        if not proj:
+            return False, False
+        if clean_mid:
+            dup = conn.execute(
+                "SELECT id FROM timeline_events WHERE project_id = ? AND source_message_id = ?",
+                (project_id, clean_mid),
+            ).fetchone()
+            if dup:
+                return True, False
+        conn.execute(
+            """
+            INSERT INTO timeline_events (
+                project_id, occurred_at, source_platform, actor_name, source_message_id, summary, raw_excerpt
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                ts,
+                source_platform,
+                actor_name.strip() or "Update",
+                clean_mid,
+                summary.strip(),
+                raw_excerpt.strip(),
+            ),
+        )
+        existing_dt = parse_iso(proj["last_update_at"])
+        if existing_dt is None or ts_dt >= existing_dt:
+            conn.execute(
+                """
+                UPDATE projects
+                SET latest_summary = ?, last_update_at = ?, snoozed_until = NULL
+                WHERE id = ?
+                """,
+                (summary.strip(), ts, project_id),
+            )
+        return True, True
+
     def log_project_update(
         self,
         project_id: int,
@@ -835,49 +1155,19 @@ class Database:
         raw_excerpt: str = "",
         source_message_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        ts_dt = parse_iso(occurred_at) or utc_now()
-        ts = to_iso(ts_dt)
-        clean_mid = (source_message_id or "").strip() or None
         with self.connect() as conn:
-            proj = conn.execute(
-                "SELECT id, last_update_at FROM projects WHERE id = ?", (project_id,)
-            ).fetchone()
-            if not proj:
-                return None
-            if clean_mid:
-                dup = conn.execute(
-                    "SELECT id FROM timeline_events WHERE project_id = ? AND source_message_id = ?",
-                    (project_id, clean_mid),
-                ).fetchone()
-                if dup:
-                    return self.get_project(project_id)
-            conn.execute(
-                """
-                INSERT INTO timeline_events (
-                    project_id, occurred_at, source_platform, actor_name, source_message_id, summary, raw_excerpt
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    project_id,
-                    ts,
-                    source_platform,
-                    actor_name.strip() or "Update",
-                    clean_mid,
-                    summary.strip(),
-                    raw_excerpt.strip(),
-                ),
+            found, _ = self._insert_timeline_conn(
+                conn,
+                project_id=project_id,
+                summary=summary,
+                actor_name=actor_name,
+                source_platform=source_platform,
+                occurred_at=occurred_at,
+                raw_excerpt=raw_excerpt,
+                source_message_id=source_message_id,
             )
-            existing_dt = parse_iso(proj["last_update_at"])
-            if existing_dt is None or ts_dt >= existing_dt:
-                conn.execute(
-                    """
-                    UPDATE projects
-                    SET latest_summary = ?, last_update_at = ?, snoozed_until = NULL
-                    WHERE id = ?
-                    """,
-                    (summary.strip(), ts, project_id),
-                )
+            if not found:
+                return None
         return self.get_project(project_id)
 
     def snooze_project(self, project_id: int, hours: int = 24) -> Optional[dict[str, Any]]:
@@ -891,9 +1181,29 @@ class Database:
                 return None
         return self.get_project(project_id)
 
+    def find_best_chat_for_project(self, project: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Find the best known priority_chat for a project (linked chats first, then owner contact)."""
+        chats = self.list_priority_chats()
+        linked = {lc.strip().lower() for lc in project.get("linked_chats", []) if lc.strip()}
+        for ch in chats:
+            if ch["chat_title"].strip().lower() in linked:
+                return ch
+        owner_id = project.get("owner_contact_id")
+        if owner_id:
+            for ch in chats:
+                if ch.get("contact_id") == owner_id:
+                    return ch
+        owner_name = (project.get("owner_name") or "").strip().lower()
+        if owner_name:
+            for ch in chats:
+                if owner_name in ch["chat_title"].strip().lower():
+                    return ch
+        return None
+
     # ---- Follow-ups ----
-    def list_follow_ups(self, include_done: bool = True) -> list[dict[str, Any]]:
+    def list_follow_ups(self, include_done: bool = True, now: Optional[datetime] = None) -> list[dict[str, Any]]:
         where = "" if include_done else "WHERE f.status = 'open'"
+        ref_now = now or utc_now()
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
@@ -905,13 +1215,129 @@ class Database:
                 LEFT JOIN contacts c ON f.contact_id = c.id
                 LEFT JOIN projects p ON f.project_id = p.id
                 {where}
-                ORDER BY
-                    CASE WHEN f.status = 'open' THEN 0 ELSE 1 END ASC,
-                    f.priority_score DESC,
-                    f.created_at DESC
                 """
             ).fetchall()
-            return [dict(r) for r in rows]
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["commitment_type"] = _normalize_commitment_type(
+                item.get("commitment_type"), item.get("source_platform", "manual")
+            )
+            if item["status"] == "open":
+                # Live age-aware score so aging follow-ups rise automatically over time
+                live_score, live_reason = compute_priority_score(
+                    item.get("contact_tier"),
+                    int(item.get("urgency") or 2),
+                    str(item.get("source_platform") or "manual"),
+                    item.get("created_at"),
+                    item.get("contact_name"),
+                    now=ref_now,
+                    commitment_type=item["commitment_type"],
+                )
+                item["priority_score"] = live_score
+                item["priority_reason"] = live_reason
+            items.append(item)
+
+        items.sort(
+            key=lambda x: (
+                0 if x["status"] == "open" else 1,
+                -float(x.get("priority_score") or 0.0),
+                -(parse_iso(x.get("created_at")).timestamp() if parse_iso(x.get("created_at")) else 0.0),
+            )
+        )
+        return items
+
+    def _create_follow_up_conn(
+        self,
+        conn: sqlite3.Connection,
+        title: str,
+        context_snippet: str = "",
+        source_platform: str = "manual",
+        chat_title: str = "",
+        contact_id: Optional[int] = None,
+        project_id: Optional[int] = None,
+        urgency: int = 2,
+        due_hint: str = "",
+        created_at: Optional[str] = None,
+        source_message_id: Optional[str] = None,
+        commitment_type: str = "i_owe",
+        confidence: float = 1.0,
+    ) -> tuple[dict[str, Any], bool]:
+        created_iso = to_iso(parse_iso(created_at) or utc_now())
+        clean_mid = (source_message_id or "").strip() or None
+        ctype = _normalize_commitment_type(commitment_type, source_platform)
+        if clean_mid:
+            existing = conn.execute(
+                """
+                SELECT f.*, c.name AS contact_name, c.priority_tier AS contact_tier, p.name AS project_name
+                FROM follow_ups f
+                LEFT JOIN contacts c ON f.contact_id = c.id
+                LEFT JOIN projects p ON f.project_id = p.id
+                WHERE f.source_message_id = ?
+                """,
+                (clean_mid,),
+            ).fetchone()
+            if existing:
+                return dict(existing), False
+
+        tier: Optional[int] = None
+        cname: Optional[str] = None
+        if contact_id:
+            crow = conn.execute(
+                "SELECT priority_tier, name FROM contacts WHERE id = ?", (contact_id,)
+            ).fetchone()
+            if crow:
+                tier, cname = crow["priority_tier"], crow["name"]
+            else:
+                contact_id = None
+
+        if project_id:
+            prow = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not prow:
+                project_id = None
+
+        score, reason = compute_priority_score(
+            tier, urgency, source_platform, created_iso, cname, commitment_type=ctype
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO follow_ups (
+                title, context_snippet, source_platform, chat_title, source_message_id,
+                contact_id, project_id, urgency, commitment_type, confidence, priority_score,
+                priority_reason, due_hint, status, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+            """,
+            (
+                title.strip(),
+                context_snippet.strip(),
+                source_platform,
+                chat_title.strip(),
+                clean_mid,
+                contact_id,
+                project_id,
+                max(1, min(3, int(urgency or 2))),
+                ctype,
+                max(0.0, min(1.0, float(confidence))),
+                score,
+                reason,
+                due_hint.strip(),
+                created_iso,
+            ),
+        )
+        fid = cur.lastrowid
+        row = conn.execute(
+            """
+            SELECT f.*, c.name AS contact_name, c.priority_tier AS contact_tier, p.name AS project_name
+            FROM follow_ups f
+            LEFT JOIN contacts c ON f.contact_id = c.id
+            LEFT JOIN projects p ON f.project_id = p.id
+            WHERE f.id = ?
+            """,
+            (fid,),
+        ).fetchone()
+        return dict(row), True
 
     def create_follow_up(
         self,
@@ -925,70 +1351,26 @@ class Database:
         due_hint: str = "",
         created_at: Optional[str] = None,
         source_message_id: Optional[str] = None,
+        commitment_type: str = "i_owe",
+        confidence: float = 1.0,
     ) -> dict[str, Any]:
-        created_iso = to_iso(parse_iso(created_at) or utc_now())
-        clean_mid = (source_message_id or "").strip() or None
-        tier: Optional[int] = None
-        cname: Optional[str] = None
         with self.connect() as conn:
-            if clean_mid:
-                existing = conn.execute(
-                    """
-                    SELECT f.*, c.name AS contact_name, c.priority_tier AS contact_tier, p.name AS project_name
-                    FROM follow_ups f
-                    LEFT JOIN contacts c ON f.contact_id = c.id
-                    LEFT JOIN projects p ON f.project_id = p.id
-                    WHERE f.source_message_id = ?
-                    """,
-                    (clean_mid,),
-                ).fetchone()
-                if existing:
-                    return dict(existing)
-            if contact_id:
-                crow = conn.execute(
-                    "SELECT priority_tier, name FROM contacts WHERE id = ?", (contact_id,)
-                ).fetchone()
-                if crow:
-                    tier, cname = crow["priority_tier"], crow["name"]
-            score, reason = compute_priority_score(
-                tier, urgency, source_platform, created_iso, cname
+            item, _ = self._create_follow_up_conn(
+                conn,
+                title=title,
+                context_snippet=context_snippet,
+                source_platform=source_platform,
+                chat_title=chat_title,
+                contact_id=contact_id,
+                project_id=project_id,
+                urgency=urgency,
+                due_hint=due_hint,
+                created_at=created_at,
+                source_message_id=source_message_id,
+                commitment_type=commitment_type,
+                confidence=confidence,
             )
-            cur = conn.execute(
-                """
-                INSERT INTO follow_ups (
-                    title, context_snippet, source_platform, chat_title, source_message_id,
-                    contact_id, project_id, urgency, priority_score,
-                    priority_reason, due_hint, status, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
-                """,
-                (
-                    title.strip(),
-                    context_snippet.strip(),
-                    source_platform,
-                    chat_title.strip(),
-                    clean_mid,
-                    contact_id,
-                    project_id,
-                    urgency,
-                    score,
-                    reason,
-                    due_hint.strip(),
-                    created_iso,
-                ),
-            )
-            fid = cur.lastrowid
-            row = conn.execute(
-                """
-                SELECT f.*, c.name AS contact_name, c.priority_tier AS contact_tier, p.name AS project_name
-                FROM follow_ups f
-                LEFT JOIN contacts c ON f.contact_id = c.id
-                LEFT JOIN projects p ON f.project_id = p.id
-                WHERE f.id = ?
-                """,
-                (fid,),
-            ).fetchone()
-            return dict(row)
+            return item
 
     def patch_follow_up(
         self,
@@ -996,6 +1378,8 @@ class Database:
         status: Optional[str] = None,
         urgency: Optional[int] = None,
         title: Optional[str] = None,
+        commitment_type: Optional[str] = None,
+        resolution_note: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
             existing = conn.execute(
@@ -1012,8 +1396,15 @@ class Database:
             new_status = status or existing["status"]
             new_urg = urgency if urgency is not None else existing["urgency"]
             new_title = title.strip() if title else existing["title"]
+            new_ctype = (
+                _normalize_commitment_type(commitment_type, existing["source_platform"])
+                if commitment_type
+                else existing["commitment_type"]
+            )
+            new_note = resolution_note.strip() if resolution_note is not None else existing["resolution_note"]
             completed_at = (
-                to_iso(utc_now()) if new_status == "done" and existing["status"] != "done"
+                to_iso(utc_now())
+                if new_status == "done" and existing["status"] != "done"
                 else (None if new_status == "open" else existing["completed_at"])
             )
             score, reason = compute_priority_score(
@@ -1022,15 +1413,16 @@ class Database:
                 existing["source_platform"],
                 existing["created_at"],
                 existing["contact_name"],
+                commitment_type=new_ctype,
             )
             conn.execute(
                 """
                 UPDATE follow_ups
-                SET status = ?, urgency = ?, title = ?, completed_at = ?,
-                    priority_score = ?, priority_reason = ?
+                SET status = ?, urgency = ?, title = ?, commitment_type = ?, resolution_note = ?,
+                    completed_at = ?, priority_score = ?, priority_reason = ?
                 WHERE id = ?
                 """,
-                (new_status, new_urg, new_title, completed_at, score, reason, followup_id),
+                (new_status, new_urg, new_title, new_ctype, new_note, completed_at, score, reason, followup_id),
             )
             row = conn.execute(
                 """
@@ -1043,6 +1435,11 @@ class Database:
                 (followup_id,),
             ).fetchone()
             return dict(row)
+
+    def delete_follow_up(self, followup_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM follow_ups WHERE id = ?", (followup_id,))
+            return cur.rowcount > 0
 
     # ---- Priority Chats ----
     def list_priority_chats(self) -> list[dict[str, Any]]:
@@ -1062,6 +1459,58 @@ class Database:
                 out.append(d)
             return out
 
+    def _upsert_priority_chat_conn(
+        self,
+        conn: sqlite3.Connection,
+        chat_id: str,
+        chat_title: str,
+        platform: str,
+        contact_id: Optional[int],
+        unread_count: int,
+        last_message_preview: str,
+        last_message_at: str,
+        needs_reply: bool,
+    ) -> None:
+        tier: Optional[int] = None
+        if contact_id:
+            row = conn.execute(
+                "SELECT priority_tier FROM contacts WHERE id = ?", (contact_id,)
+            ).fetchone()
+            if row:
+                tier = row["priority_tier"]
+            else:
+                contact_id = None
+        score = compute_chat_priority_score(tier, unread_count, needs_reply, platform)
+        conn.execute(
+            """
+            INSERT INTO priority_chats (
+                chat_id, chat_title, platform, contact_id, unread_count,
+                last_message_preview, last_message_at, needs_reply, priority_score
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                chat_title = excluded.chat_title,
+                platform = excluded.platform,
+                contact_id = excluded.contact_id,
+                unread_count = excluded.unread_count,
+                last_message_preview = excluded.last_message_preview,
+                last_message_at = excluded.last_message_at,
+                needs_reply = excluded.needs_reply,
+                priority_score = excluded.priority_score
+            """,
+            (
+                chat_id,
+                chat_title,
+                platform,
+                contact_id,
+                unread_count,
+                last_message_preview[:240],
+                last_message_at,
+                1 if needs_reply else 0,
+                score,
+            ),
+        )
+
     def upsert_priority_chat(
         self,
         chat_id: str,
@@ -1073,44 +1522,226 @@ class Database:
         last_message_at: str,
         needs_reply: bool,
     ) -> None:
-        tier: Optional[int] = None
         with self.connect() as conn:
-            if contact_id:
-                row = conn.execute(
-                    "SELECT priority_tier FROM contacts WHERE id = ?", (contact_id,)
-                ).fetchone()
-                if row:
-                    tier = row["priority_tier"]
-            score = compute_chat_priority_score(tier, unread_count, needs_reply, platform)
-            conn.execute(
+            self._upsert_priority_chat_conn(
+                conn,
+                chat_id=chat_id,
+                chat_title=chat_title,
+                platform=platform,
+                contact_id=contact_id,
+                unread_count=unread_count,
+                last_message_preview=last_message_preview,
+                last_message_at=last_message_at,
+                needs_reply=needs_reply,
+            )
+
+    # ---- Raw Message Archive & Sliding Context ----
+    def _archive_messages_conn(self, conn: sqlite3.Connection, raw_messages: list[dict[str, Any]]) -> int:
+        inserted = 0
+        for m in raw_messages:
+            mid = str(m.get("message_id") or "").strip()
+            cid = str(m.get("chat_id") or "").strip()
+            if not mid or not cid:
+                continue
+            cur = conn.execute(
                 """
-                INSERT INTO priority_chats (
-                    chat_id, chat_title, platform, contact_id, unread_count,
-                    last_message_preview, last_message_at, needs_reply, priority_score
+                INSERT OR IGNORE INTO messages (
+                    message_id, chat_id, chat_title, platform, sender_name, sender_handle,
+                    text, timestamp, sort_key, is_from_me, forwarded_from,
+                    attachment_label, attachment_local_path
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    chat_title = excluded.chat_title,
-                    platform = excluded.platform,
-                    contact_id = excluded.contact_id,
-                    unread_count = excluded.unread_count,
-                    last_message_preview = excluded.last_message_preview,
-                    last_message_at = excluded.last_message_at,
-                    needs_reply = excluded.needs_reply,
-                    priority_score = excluded.priority_score
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    chat_id,
-                    chat_title,
-                    platform,
-                    contact_id,
-                    unread_count,
-                    last_message_preview[:240],
-                    last_message_at,
-                    1 if needs_reply else 0,
-                    score,
+                    mid,
+                    cid,
+                    str(m.get("chat_title") or "Chat"),
+                    str(m.get("platform") or "whatsapp"),
+                    str(m.get("sender_name") or ""),
+                    str(m.get("sender_handle") or ""),
+                    str(m.get("text") or ""),
+                    str(m.get("timestamp") or to_iso(utc_now())),
+                    str(m.get("sort_key") or ""),
+                    1 if m.get("is_from_me") else 0,
+                    str(m.get("forwarded_from") or ""),
+                    str(m.get("attachment_label") or ""),
+                    str(m.get("attachment_local_path") or ""),
                 ),
             )
+            if cur.rowcount > 0:
+                inserted += 1
+        return inserted
+
+    def get_recent_messages_for_chats(self, chat_ids: list[str], per_chat: int = 5) -> dict[str, list[dict[str, Any]]]:
+        """Return the last N archived messages per chat for sliding-window thread context."""
+        out: dict[str, list[dict[str, Any]]] = {}
+        if not chat_ids:
+            return out
+        with self.connect() as conn:
+            for cid in chat_ids:
+                rows = conn.execute(
+                    """
+                    SELECT message_id, chat_id, chat_title, platform, sender_name, text,
+                           timestamp, is_from_me, forwarded_from
+                    FROM messages
+                    WHERE chat_id = ?
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (cid, per_chat),
+                ).fetchall()
+                if rows:
+                    out[cid] = [dict(r) for r in reversed(rows)]
+        return out
+
+    # ---- Atomic Triage Persistence ----
+    def apply_triage_batch(
+        self,
+        *,
+        follow_ups: list[dict[str, Any]],
+        timeline_events: list[dict[str, Any]],
+        chat_snapshots: list[dict[str, Any]],
+        chat_reply_flags: dict[str, bool],
+        pending_cursors: dict[str, Any],
+        raw_messages: list[dict[str, Any]],
+        resolved_followups: list[dict[str, Any]],
+        mode: str,
+        messages_count: int,
+        engine_used: str,
+    ) -> dict[str, Any]:
+        """
+        Persist raw messages, follow-ups, timeline events, optional resolution notes,
+        priority chats, sync cursors, and sync run record in ONE atomic SQLite transaction.
+        """
+        now_iso = to_iso(utc_now())
+        followups_added = 0
+        timeline_added = 0
+        messages_archived = 0
+        followups_resolved = 0
+
+        with self.connect() as conn:
+            contacts = [dict(r) for r in conn.execute("SELECT * FROM contacts").fetchall()]
+            messages_archived = self._archive_messages_conn(conn, raw_messages)
+
+            existing_titles = {
+                str(r["title"]).lower()
+                for r in conn.execute("SELECT title FROM follow_ups").fetchall()
+            }
+
+            for item in follow_ups:
+                title = str(item.get("title") or "").strip()
+                src_mid = str(item.get("source_message_id") or "").strip() or None
+                if not title:
+                    continue
+                if not src_mid and title.lower() in existing_titles:
+                    continue
+                created, inserted = self._create_follow_up_conn(
+                    conn,
+                    title=title,
+                    context_snippet=str(item.get("context_snippet") or ""),
+                    source_platform=str(item.get("source_platform") or "whatsapp"),
+                    chat_title=str(item.get("chat_title") or ""),
+                    contact_id=item.get("contact_id"),
+                    project_id=item.get("project_id"),
+                    urgency=int(item.get("urgency") or 2),
+                    due_hint=str(item.get("due_hint") or ""),
+                    created_at=item.get("created_at"),
+                    source_message_id=src_mid,
+                    commitment_type=str(item.get("commitment_type") or "i_owe"),
+                    confidence=float(item.get("confidence", 1.0) or 1.0),
+                )
+                existing_titles.add(created["title"].lower())
+                if inserted:
+                    followups_added += 1
+
+            for ev in timeline_events:
+                pid = ev.get("project_id")
+                summary = str(ev.get("summary") or "").strip()
+                if not pid or not summary:
+                    continue
+                try:
+                    pid_int = int(pid)
+                except (TypeError, ValueError):
+                    continue
+                src_mid = str(ev.get("source_message_id") or "").strip() or None
+                _, inserted = self._insert_timeline_conn(
+                    conn,
+                    project_id=pid_int,
+                    summary=summary,
+                    actor_name=str(ev.get("actor_name") or "Chat update"),
+                    source_platform=str(ev.get("source_platform") or "whatsapp"),
+                    occurred_at=ev.get("occurred_at"),
+                    raw_excerpt=str(ev.get("raw_excerpt") or ""),
+                    source_message_id=src_mid,
+                )
+                if inserted:
+                    timeline_added += 1
+
+            # Soft-close or annotate high-confidence semantic resolutions
+            for res in resolved_followups:
+                try:
+                    fid = int(res.get("followup_id"))
+                    conf = float(res.get("confidence", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                reason = str(res.get("reason") or "Resolved in chat").strip()
+                if conf >= 0.85:
+                    cur = conn.execute(
+                        """
+                        UPDATE follow_ups
+                        SET status = 'done', completed_at = ?, resolution_note = ?
+                        WHERE id = ? AND status = 'open'
+                        """,
+                        (now_iso, reason, fid),
+                    )
+                    if cur.rowcount > 0:
+                        followups_resolved += 1
+                elif conf >= 0.55:
+                    conn.execute(
+                        """
+                        UPDATE follow_ups
+                        SET resolution_note = ?
+                        WHERE id = ? AND status = 'open'
+                        """,
+                        (f"Possible resolution: {reason}", fid),
+                    )
+
+            for snap in chat_snapshots:
+                matched = _match_contact_record(
+                    str(snap.get("chat_title") or ""), contacts
+                ) or _match_contact_record(str(snap.get("sender_handle") or ""), contacts)
+                self._upsert_priority_chat_conn(
+                    conn,
+                    chat_id=snap["chat_id"],
+                    chat_title=snap["chat_title"],
+                    platform=snap["platform"],
+                    contact_id=matched["id"] if matched else None,
+                    unread_count=int(snap.get("unread_count") or 0),
+                    last_message_preview=str(snap.get("last_message_preview") or ""),
+                    last_message_at=str(snap.get("last_message_at") or now_iso),
+                    needs_reply=bool(chat_reply_flags.get(snap["chat_id"], True)),
+                )
+
+            self._set_sync_cursors_conn(conn, pending_cursors, now_iso)
+
+            cur = conn.execute(
+                """
+                INSERT INTO sync_runs (
+                    ran_at, mode, messages_scanned, followups_added, timeline_added, ai_engine_used
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (now_iso, mode, messages_count, followups_added, timeline_added, engine_used),
+            )
+            run = dict(conn.execute("SELECT * FROM sync_runs WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+        return {
+            "run": run,
+            "followups_added": followups_added,
+            "timeline_added": timeline_added,
+            "messages_archived": messages_archived,
+            "followups_resolved": followups_resolved,
+        }
 
     # ---- Timeline ----
     def list_timeline(
@@ -1154,7 +1785,12 @@ class Database:
                 ORDER BY ce.start_at ASC
                 """
             ).fetchall()
-            return [dict(r) for r in rows]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["is_all_day"] = bool(item.get("is_all_day"))
+                out.append(item)
+            return out
 
     def create_local_calendar_event(
         self,
@@ -1166,14 +1802,17 @@ class Database:
         project_id: Optional[int] = None,
         gcal_event_id: Optional[str] = None,
         sync_source: str = "local",
+        is_all_day: bool = False,
+        calendar_id: str = "primary",
     ) -> dict[str, Any]:
         with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO calendar_events (
-                    gcal_event_id, title, start_at, end_at, location, notes, project_id, sync_source
+                    gcal_event_id, title, start_at, end_at, location, notes, project_id,
+                    sync_source, is_all_day, calendar_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     gcal_event_id,
@@ -1184,6 +1823,8 @@ class Database:
                     notes.strip(),
                     project_id,
                     sync_source,
+                    1 if is_all_day else 0,
+                    calendar_id.strip() or "primary",
                 ),
             )
             row = conn.execute(
@@ -1195,15 +1836,21 @@ class Database:
                 """,
                 (cur.lastrowid,),
             ).fetchone()
-            return dict(row)
+            item = dict(row)
+            item["is_all_day"] = bool(item.get("is_all_day"))
+            return item
 
     def update_local_calendar_event(
         self,
         event_id: int,
         **fields: Any,
     ) -> Optional[dict[str, Any]]:
-        allowed = {"title", "start_at", "end_at", "location", "notes", "project_id"}
-        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        allowed = {"title", "start_at", "end_at", "location", "notes", "project_id", "is_all_day", "calendar_id"}
+        updates: dict[str, Any] = {}
+        for k, v in fields.items():
+            if k not in allowed or v is None:
+                continue
+            updates[k] = (1 if v else 0) if k == "is_all_day" else v
         with self.connect() as conn:
             existing = conn.execute(
                 "SELECT * FROM calendar_events WHERE id = ?", (event_id,)
@@ -1226,7 +1873,9 @@ class Database:
                 """,
                 (event_id,),
             ).fetchone()
-            return dict(row)
+            item = dict(row)
+            item["is_all_day"] = bool(item.get("is_all_day"))
+            return item
 
     def delete_local_calendar_event(self, event_id: int) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
@@ -1236,7 +1885,9 @@ class Database:
             if not row:
                 return None
             conn.execute("DELETE FROM calendar_events WHERE id = ?", (event_id,))
-            return dict(row)
+            item = dict(row)
+            item["is_all_day"] = bool(item.get("is_all_day"))
+            return item
 
     # ---- Cursors & Sync Audit ----
     def get_sync_cursor(self, chat_id: str) -> Optional[str]:
@@ -1247,37 +1898,116 @@ class Database:
             ).fetchone()
             return row["last_message_id"] if row else None
 
-    def set_sync_cursor(self, chat_id: str, last_message_id: str) -> None:
-        self.set_sync_cursors_batch({chat_id: last_message_id})
+    def get_sync_cursor_info(self, chat_id: str) -> Optional[dict[str, str]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT chat_id, last_message_id, cursor_token, last_sort_key, last_synced_at "
+                "FROM sync_cursors WHERE chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            return dict(row) if row else None
 
-    def set_sync_cursors_batch(self, cursors: dict[str, str]) -> None:
+    def set_sync_cursor(
+        self,
+        chat_id: str,
+        last_message_id: str,
+        cursor_token: str = "",
+        last_sort_key: str = "",
+    ) -> None:
+        self.set_sync_cursors_batch(
+            {
+                chat_id: {
+                    "last_message_id": last_message_id,
+                    "cursor_token": cursor_token,
+                    "last_sort_key": last_sort_key,
+                }
+            }
+        )
+
+    def _set_sync_cursors_conn(
+        self, conn: sqlite3.Connection, cursors: dict[str, Any], now_iso: str
+    ) -> None:
+        if not cursors:
+            return
+        rows: list[tuple[str, str, str, str, str]] = []
+        for cid, val in cursors.items():
+            if not cid or not val:
+                continue
+            if isinstance(val, dict):
+                mid = str(val.get("last_message_id") or val.get("message_id") or "").strip()
+                ctok = str(val.get("cursor_token") or val.get("cursor") or "").strip()
+                skey = str(val.get("last_sort_key") or val.get("sort_key") or "").strip()
+            else:
+                mid = str(val).strip()
+                ctok = ""
+                skey = ""
+            if mid:
+                rows.append((cid, mid, ctok, skey, now_iso))
+        if not rows:
+            return
+        conn.executemany(
+            """
+            INSERT INTO sync_cursors (chat_id, last_message_id, cursor_token, last_sort_key, last_synced_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                last_message_id = excluded.last_message_id,
+                cursor_token = CASE WHEN excluded.cursor_token != '' THEN excluded.cursor_token ELSE sync_cursors.cursor_token END,
+                last_sort_key = CASE WHEN excluded.last_sort_key != '' THEN excluded.last_sort_key ELSE sync_cursors.last_sort_key END,
+                last_synced_at = excluded.last_synced_at
+            """,
+            rows,
+        )
+
+    def set_sync_cursors_batch(self, cursors: dict[str, Any]) -> None:
         """Atomically commit multiple chat cursors after consolidation persistence."""
         if not cursors:
             return
         now_iso = to_iso(utc_now())
-        rows = [(cid, mid, now_iso) for cid, mid in cursors.items() if cid and mid]
-        if not rows:
-            return
         with self.connect() as conn:
-            conn.executemany(
-                """
-                INSERT INTO sync_cursors (chat_id, last_message_id, last_synced_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET
-                    last_message_id = excluded.last_message_id,
-                    last_synced_at = excluded.last_synced_at
-                """,
-                rows,
-            )
+            self._set_sync_cursors_conn(conn, cursors, now_iso)
 
     def search_local_messages(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        """Search timeline events, follow-ups, and chat previews locally."""
+        """Search archived messages (FTS5 BM25), timeline events, follow-ups, and chat previews locally."""
         clean = query.strip()
         if not clean:
             return []
         pattern = f"%{clean}%"
         results: list[dict[str, Any]] = []
         with self.connect() as conn:
+            # 1. FTS5 BM25 ranked archive search (with LIKE fallback)
+            fts_q = _build_fts5_query(clean)
+            if self.fts5_enabled and fts_q:
+                try:
+                    archived = conn.execute(
+                        """
+                        SELECT m.timestamp, m.platform, m.sender_name, m.chat_title,
+                               m.text, m.forwarded_from, m.attachment_local_path
+                        FROM messages_fts
+                        JOIN messages m ON m.id = messages_fts.rowid
+                        WHERE messages_fts MATCH ?
+                        ORDER BY bm25(messages_fts), m.timestamp DESC
+                        LIMIT ?
+                        """,
+                        (fts_q, limit),
+                    ).fetchall()
+                    results.extend(dict(r) for r in archived)
+                except sqlite3.OperationalError:
+                    pass
+            if not results:
+                archived_like = conn.execute(
+                    """
+                    SELECT timestamp, platform, sender_name, chat_title,
+                           text, forwarded_from, attachment_local_path
+                    FROM messages
+                    WHERE text LIKE ? OR chat_title LIKE ? OR sender_name LIKE ? OR forwarded_from LIKE ?
+                    ORDER BY timestamp DESC
+                    LIMIT ?
+                    """,
+                    (pattern, pattern, pattern, pattern, limit),
+                ).fetchall()
+                results.extend(dict(r) for r in archived_like)
+
+            # 2. Timeline, follow-ups, and chat previews
             tl = conn.execute(
                 """
                 SELECT t.occurred_at AS timestamp, t.source_platform AS platform,
@@ -1324,7 +2054,7 @@ class Database:
 
         seen: set[tuple[str, str]] = set()
         deduped: list[dict[str, Any]] = []
-        for item in sorted(results, key=lambda x: str(x.get("timestamp") or ""), reverse=True):
+        for item in results:
             key = (str(item.get("chat_title") or ""), str(item.get("text") or "")[:100])
             if key in seen:
                 continue

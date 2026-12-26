@@ -5,5 +5,13 @@
   "display": "standalone",
   "background_color": "#F3F5F8",
   "theme_color": "#1D5BD6",
-  "description": "One-look daily briefing across Telegram Saved Messages, WhatsApp, project timelines, and Google Calendar."
+  "description": "One-look daily briefing across Telegram Saved Messages, WhatsApp, project timelines, and Google Calendar.",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
 }

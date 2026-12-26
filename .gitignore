@@ -6,8 +6,10 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Local runtime state & secrets
+# Local runtime state, sessions & secrets
 data/*.db*
+data/*.session*
+data/media/
 data/token.json
 data/credentials.json
 data/settings.json

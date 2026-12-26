@@ -6,7 +6,10 @@
   <meta name="color-scheme" content="light dark">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="theme-color" content="#1D5BD6">
   <title>OneLook — Personal AI Briefing</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -26,7 +29,7 @@
 
       <div class="topbar-actions">
         <span id="modeBadge" class="status-pill">Demo inbox</span>
-        <button id="manageBtn" type="button" class="btn btn-secondary">People & projects</button>
+        <button id="manageBtn" type="button" class="btn btn-secondary">People &amp; projects</button>
         <button id="consolidateBtn" type="button" class="btn btn-primary">Run consolidation</button>
       </div>
     </div>
@@ -72,12 +75,12 @@
           <div class="sheet-head">
             <div>
               <h2 id="followupsHeading" class="sheet-title">Priority follow-ups</h2>
-              <p class="sheet-note">Ranked by VIP tier, Telegram Saved intent, urgency, and age</p>
+              <p class="sheet-note">Ranked live by VIP tier, Saved Messages intent, urgency, and age</p>
             </div>
             <button id="toggleDoneBtn" type="button" class="btn btn-ghost">Show completed</button>
           </div>
 
-          <form id="quickFollowupForm" class="inline-form">
+          <form id="quickFollowupForm" class="inline-form inline-form-3">
             <input
               id="quickFollowupInput"
               type="text"
@@ -86,6 +89,11 @@
               aria-label="New follow-up title"
               required
             >
+            <select id="quickFollowupType" class="text-input compact-select" aria-label="Commitment type">
+              <option value="i_owe" selected>I Owe</option>
+              <option value="waiting_on">Waiting On</option>
+              <option value="note">Note</option>
+            </select>
             <button type="submit" class="btn btn-secondary">Add</button>
           </form>
 
@@ -124,7 +132,10 @@
               <h2 id="calendarHeading" class="sheet-title">Schedule</h2>
               <p id="calendarSourceNote" class="sheet-note">Local preview calendar</p>
             </div>
-            <button id="addEventBtn" type="button" class="btn btn-primary-sm">Add event</button>
+            <div class="meta-row">
+              <button id="refreshCalendarBtn" type="button" class="btn btn-secondary btn-sm">Sync</button>
+              <button id="addEventBtn" type="button" class="btn btn-primary-sm">Add event</button>
+            </div>
           </div>
           <ul id="calendarList" class="calendar-list"></ul>
         </section>
@@ -133,15 +144,11 @@
           <div class="sheet-head">
             <div>
               <h2 id="chatHeading" class="sheet-title">OneLook assistant</h2>
-              <p class="sheet-note">Ask about projects or add, edit, and remove calendar items</p>
+              <p class="sheet-note">Ask about projects, search chats (FTS5), or manage calendar items</p>
             </div>
           </div>
 
-          <div class="prompt-chips" aria-label="Suggested prompts">
-            <button type="button" class="chip-btn" data-prompt="What is the latest update on Harbor Migration?">Harbor status</button>
-            <button type="button" class="chip-btn" data-prompt="Add Project Atlas review tomorrow 10am to 11am">Add meeting</button>
-            <button type="button" class="chip-btn" data-prompt="What are my highest priority follow-ups?">Top priorities</button>
-          </div>
+          <div id="promptChips" class="prompt-chips" aria-label="Suggested prompts"></div>
 
           <div id="chatMessages" class="chat-thread" aria-live="polite"></div>
 
@@ -150,7 +157,7 @@
               id="chatInput"
               type="text"
               class="text-input"
-              placeholder="Ask OneLook or edit calendar..."
+              placeholder="Ask OneLook, search messages, or edit calendar..."
               aria-label="Message OneLook assistant"
               required
             >
@@ -212,11 +219,11 @@
     </form>
   </dialog>
 
-  <!-- Manage VIP Contacts & Projects Modal -->
+  <!-- Manage VIP Contacts, Projects & Runtime Settings Modal -->
   <dialog id="manageDialog" class="modal-dialog" closedby="any" aria-labelledby="manageDialogTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-head">
-        <h2 id="manageDialogTitle">VIP people and tracked projects</h2>
+        <h2 id="manageDialogTitle">VIP people, tracked projects &amp; runtime</h2>
         <button type="button" id="manageCloseBtn" class="btn-icon" aria-label="Close modal">✕</button>
       </div>
 
@@ -241,6 +248,9 @@
             <button type="submit" class="btn btn-secondary">Save contact</button>
           </form>
           <ul id="manageContactsList" class="compact-list"></ul>
+
+          <h3 class="sub-heading" style="margin-top: 1rem;">Tracked projects</h3>
+          <ul id="manageProjectsList" class="compact-list"></ul>
         </section>
 
         <section>
@@ -248,15 +258,16 @@
           <form id="projectForm" class="stack-form">
             <input id="projectNameInput" type="text" class="text-input" placeholder="Project name (e.g. Project Orion)" required>
             <input id="projectKeywordsInput" type="text" class="text-input" placeholder="Keywords comma-separated (orion, vendor)">
+            <input id="projectLinkedChatsInput" type="text" class="text-input" placeholder="Linked chat titles comma-separated (optional)">
             <div class="field-row">
               <select id="projectOwnerInput" class="text-input" aria-label="Project owner"></select>
-              <input id="projectStaleDaysInput" type="number" min="1" max="30" value="3" class="text-input" aria-label="Silence threshold in days">
+              <input id="projectStaleDaysInput" type="number" min="1" max="60" value="3" class="text-input" aria-label="Silence threshold in days">
             </div>
             <button type="submit" class="btn btn-secondary">Add project</button>
           </form>
 
           <div class="settings-box">
-            <h3 class="sub-heading">Runtime and 24/7 schedule</h3>
+            <h3 class="sub-heading">Runtime, connectors &amp; 24/7 schedule</h3>
             <label class="toggle-row">
               <input id="demoModeToggle" type="checkbox">
               <span>Use built-in Demo Inbox (disable when Beeper Desktop is running)</span>
@@ -265,9 +276,41 @@
               <input id="scheduledSyncToggle" type="checkbox">
               <span>Enable scheduled 24/7 background consolidation</span>
             </label>
+            <label class="toggle-row">
+              <input id="ignoreMutedToggle" type="checkbox">
+              <span>Ignore muted non-project group chats</span>
+            </label>
+            <label class="toggle-row">
+              <input id="downloadMediaToggle" type="checkbox">
+              <span>Download Beeper voice notes &amp; attachments locally</span>
+            </label>
+            <label class="toggle-row">
+              <input id="telegramMtprotoToggle" type="checkbox">
+              <span>Use direct Telegram MTProto for Saved Messages (optional)</span>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Batch sync times (24h)</span>
+                <input id="scheduledTimesInput" type="text" class="text-input" placeholder="09:00, 13:00, 18:00">
+              </label>
+              <label class="field">
+                <span>Timezone (IANA)</span>
+                <input id="timezoneInput" type="text" class="text-input" placeholder="Asia/Singapore">
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>Beeper API URL</span>
+                <input id="beeperUrlInput" type="text" class="text-input" placeholder="http://127.0.0.1:23373">
+              </label>
+              <label class="field">
+                <span>Telegram Chat ID (optional)</span>
+                <input id="telegramChatIdInput" type="text" class="text-input" placeholder="Private digest chat ID">
+              </label>
+            </div>
             <label class="field">
-              <span>Batch sync times (24h HH:MM, comma-separated)</span>
-              <input id="scheduledTimesInput" type="text" class="text-input" placeholder="09:00, 13:00, 18:00">
+              <span>Allowed Tailscale users (optional, comma-separated emails)</span>
+              <input id="tailscaleUsersInput" type="text" class="text-input" placeholder="you@example.com">
             </label>
             <div class="modal-actions-left">
               <button type="button" id="saveSettingsBtn" class="btn btn-secondary">Save runtime settings</button>
@@ -290,17 +333,19 @@
       <p id="checkinProjectMeta" class="modal-body-text"></p>
 
       <label class="field">
-        <span>Draft check-in message (copy to WhatsApp or Telegram — never auto-sent)</span>
+        <span>Draft check-in message (review &amp; send manually — never auto-sent)</span>
         <textarea id="checkinDraftText" rows="3" class="text-input"></textarea>
       </label>
       <div class="modal-actions-left">
-        <button type="button" id="copyDraftBtn" class="btn btn-secondary">Copy draft</button>
+        <button type="button" id="openBeeperDraftBtn" class="btn btn-primary btn-sm">Open draft in Beeper</button>
+        <button type="button" id="copyDraftBtn" class="btn btn-secondary btn-sm">Copy draft</button>
       </div>
 
       <hr class="divider">
 
       <form id="manualUpdateForm" class="stack-form">
         <input type="hidden" id="manualUpdateProjectId">
+        <input type="hidden" id="checkinSuggestedChatId">
         <label class="field">
           <span>Or log the latest update now</span>
           <input id="manualUpdateSummary" type="text" class="text-input" placeholder="e.g. Vendor confirmed Nov 20 maintenance window" required>
