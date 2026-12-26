@@ -955,3 +955,47 @@ def test_chunked_vault_secrets_and_wal_safe_migration_bundle_round_trip(
     assert "VIP Export Check" in names
     assert restored_db.get_sync_cursor("chat-1") == "msg-42"
     assert restored_db.get_sync_cursor_info("chat-1")["cursor_token"] == "tok-42"
+
+
+def test_precommit_sensitive_info_scanner_catches_leaks_and_clears_clean_files() -> None:
+    from scripts.precommit_scan import scan_content, scan_path
+
+    # Forbidden paths must always be blocked
+    assert any(f.rule == "forbidden_data_dir" for f in scan_path("data/onelook.db"))
+    assert any(f.rule == "forbidden_env_file" for f in scan_path(".env"))
+    assert any(f.rule == "forbidden_credential_file" for f in scan_path("credentials.json"))
+    assert scan_path("app/cli.py") == []
+
+    # Sensitive content patterns must be flagged without false positives on generic docs
+    fake_gkey = "AIza" + "SyD-1234567890abcdefghij1234567890abc"
+    sample_leaks = "\n".join(
+        [
+            f"API_KEY = '{fake_gkey}'",
+            "PATH = r'C:\\Users\\alice_real_user\\Documents\\OneLook'",  # precommit-scan: allow
+            "HANDLE = '@realperson88:beeper.com'",  # precommit-scan: allow
+            "ROOM = '!AbCdEfGhIjKlMnOpQr:beeper.local'",  # precommit-scan: allow
+            "PHONE = '+6581234567'",  # precommit-scan: allow
+            "EMAIL = 'real.person@gmail.com'",  # precommit-scan: allow
+        ]
+    ).encode("utf-8")
+    rules = {f.rule for f in scan_content("app/example.py", sample_leaks)}
+    assert {
+        "google_api_key",
+        "local_user_path",
+        "beeper_personal_handle",
+        "beeper_live_room_id",
+        "phone_number",
+        "personal_email",
+    }.issubset(rules)
+
+    # Generic documentation placeholders and explicit allow-marked fixtures must pass
+    clean_doc = "\n".join(
+        [
+            "PATH = '/Users/username/OneLook'",
+            "EMAIL = 'demo@example.com'",
+            "TOKEN = 'beeper_token = \"demo-placeholder-token-1234567890\"'",
+            "ALLOW = '+6581234567'  # precommit-scan: allow",
+        ]
+    ).encode("utf-8")
+    assert scan_content("README.md", clean_doc) == []
+
