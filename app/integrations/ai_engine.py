@@ -299,7 +299,7 @@ class AIEngine:
     """
     Subscription-only AI orchestration layer:
       1. Interactive / Mobile Primary: Antigravity Desktop / Antigravity Remote skill
-         (`.gemini/skills/onelook-consolidate/SKILL.md`), using your Google AI Plus/Pro subscription directly.
+         (`.agents/skills/onelook-consolidate/SKILL.md`), using your Google AI Plus/Pro subscription directly.
       2. Headless / WebApp / 24x7 Engine: Antigravity CLI (`agy -p ... --output-format json`),
          reusing cached OAuth sign-in from your Google AI Plus/Pro subscription (zero extra API billing).
       3. Deterministic zero-cost local fallback (for demo mode & offline reliability).

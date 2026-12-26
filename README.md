@@ -13,7 +13,7 @@ It is designed around your existing **Google AI Plus / Pro subscription** (zero 
 | Mode | Purpose | macOS | Windows |
 | :--- | :--- | :--- | :--- |
 | **Bootstrap** | Create `.venv`, install deps, check `agy` CLI & `doctor` | `scripts/mac/setup.sh` | `scripts/windows/setup.bat` |
-| **Antigravity Remote (Recommended Mobile Flow)** | Trigger consolidation, briefing, search, Beeper drafts & calendar right from iPhone Antigravity Remote | `.gemini/skills/onelook-consolidate/SKILL.md` | Same |
+| **Antigravity Remote (Recommended Mobile Flow)** | Trigger consolidation, briefing, live Beeper queries (`chats`, `history`, `search`), drafts & calendar right from iPhone Antigravity Remote | `.agents/skills/onelook-consolidate/SKILL.md` | Same |
 | **Mode A — Headless One-Pass** | Pull paginated delta chats, run `agy -p` subscription triage, optional Telegram push, exit | `scripts/mac/consolidate_once.command` | `scripts/windows/consolidate_once.bat` |
 | **Mode B — Interactive WebApp** | Sync on start + open hardened `http://127.0.0.1:8000` dashboard & assistant | `scripts/mac/start_webapp.command` | `scripts/windows/start_webapp.bat` |
 | **Mode C — Permanent 24/7 Service** | Background WebApp + timezone-aware cron syncs + sleep guard + auto-restart | `scripts/mac/start_24x7.sh` + `register_launchagent.sh` | `scripts/windows/start_24x7.bat` + `register_startup_task.ps1` |

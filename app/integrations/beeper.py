@@ -3,7 +3,7 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -72,18 +72,18 @@ def _looks_automated_chat(chat_title: str, sender_name: str, raw_body: str, is_r
 
 def _natural_sort_key(value: str) -> tuple[tuple[int, int | str], ...]:
     """
-    Parse Beeper unpadded numeric sortKeys (e.g. '90', '100', '3414', '1798181735000:166')
-    into natural comparison tuples so '90' < '100' sorts chronologically rather than lexicographically.
+    Parse Beeper unpadded (and potentially negative) numeric sortKeys (e.g. '-71', '90', '100',
+    '3414', '1798181735000:166') into natural comparison tuples so '-71' < '90' < '100'.
     """
     raw = (value or "").strip()
     if not raw:
         return ()
-    parts = re.split(r"(\d+)", raw)
+    parts = re.split(r"(-?\d+)", raw)
     tokens: list[tuple[int, int | str]] = []
     for p in parts:
         if not p:
             continue
-        if p.isdigit():
+        if p.isdigit() or (len(p) > 1 and p[0] == "-" and p[1:].isdigit()):
             tokens.append((0, int(p)))
         else:
             tokens.append((1, p))
@@ -181,6 +181,401 @@ class BeeperClient:
             return False, f"Beeper API returned HTTP {resp.status_code}"
         except Exception as exc:
             return False, f"Beeper Desktop unreachable ({exc.__class__.__name__})"
+
+    def get_token_info(self) -> dict[str, Any]:
+        """Inspect Beeper token scope and expiration via GET /oauth/userinfo (no secret returned)."""
+        if not self.access_token:
+            return {"available": False, "scope": "", "expires_at": "", "days_remaining": None, "expiring_soon": False}
+        try:
+            with self._client(3.0) as client:
+                resp = client.get(f"{self.base_url}/oauth/userinfo", headers=self._headers())
+            if resp.status_code != 200:
+                return {"available": False, "scope": "", "expires_at": "", "days_remaining": None, "expiring_soon": False}
+            data = resp.json() if isinstance(resp.json(), dict) else {}
+            scope = str(data.get("scope") or "").strip()
+            exp_raw = data.get("exp")
+            expires_at = ""
+            days_remaining: Optional[float] = None
+            expiring_soon = False
+            if isinstance(exp_raw, (int, float)) and exp_raw > 0:
+                exp_dt = datetime.fromtimestamp(float(exp_raw), tz=timezone.utc)
+                expires_at = to_iso(exp_dt)
+                days_remaining = round((exp_dt - utc_now()).total_seconds() / 86400.0, 1)
+                expiring_soon = days_remaining < 7.0
+            return {
+                "available": True,
+                "scope": scope,
+                "draft_only_enforced": "write" not in scope.lower().split(),
+                "expires_at": expires_at,
+                "days_remaining": days_remaining,
+                "expiring_soon": expiring_soon,
+            }
+        except Exception:
+            return {"available": False, "scope": "", "expires_at": "", "days_remaining": None, "expiring_soon": False}
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        """List connected Beeper accounts via GET /v1/accounts."""
+        if not self.access_token:
+            return []
+        try:
+            with self._client(6.0) as client:
+                resp = client.get(f"{self.base_url}/v1/accounts", headers=self._headers())
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+            accounts = payload.get("items") if isinstance(payload, dict) else payload
+            if not isinstance(accounts, list):
+                return []
+            out: list[dict[str, Any]] = []
+            for acct in accounts:
+                if not isinstance(acct, dict):
+                    continue
+                aid = str(acct.get("accountID") or acct.get("id") or "")
+                net = str(acct.get("network") or acct.get("service") or aid)
+                if aid:
+                    out.append(
+                        {
+                            "account_id": aid,
+                            "network": net,
+                            "status": str(acct.get("status") or ""),
+                        }
+                    )
+            return out
+        except Exception:
+            return []
+
+    def _resolve_platform_account_ids(
+        self,
+        client: httpx.Client,
+        platform: str = "all",
+    ) -> tuple[dict[str, str], list[str]]:
+        acct_map = self._load_account_networks(client)
+        plat = (platform or "all").strip().lower()
+        if plat in ("whatsapp", "wa"):
+            targets = [aid for aid, net in acct_map.items() if "whatsapp" in net.lower()]
+        elif plat in ("telegram", "tg", "telegram_saved"):
+            targets = [aid for aid, net in acct_map.items() if "telegram" in net.lower()]
+        else:
+            targets = [
+                aid
+                for aid, net in acct_map.items()
+                if any(p in net.lower() for p in ("whatsapp", "telegram"))
+            ]
+        return acct_map, targets
+
+    def _normalize_chat_item(
+        self,
+        chat: dict[str, Any],
+        acct_map: dict[str, str],
+    ) -> dict[str, Any]:
+        chat_id = str(chat.get("id") or chat.get("chatID") or "")
+        chat_title = str(chat.get("title") or chat.get("name") or "Chat")
+        account_id = str(chat.get("accountID") or "")
+        network = str(chat.get("network") or acct_map.get(account_id) or account_id)
+        participants_obj = chat.get("participants") or {}
+        participants_items = (
+            participants_obj.get("items") if isinstance(participants_obj, dict) else []
+        ) or []
+        is_self = bool(chat.get("isSelf") or chat.get("isSavedMessages")) or (
+            len(participants_items) > 0
+            and all(bool(p.get("isSelf")) for p in participants_items if isinstance(p, dict))
+        )
+        platform = normalize_platform(network, chat_title, is_self)
+        preview_obj = chat.get("preview") if isinstance(chat.get("preview"), dict) else {}
+        preview_text = _extract_message_text(preview_obj) if preview_obj else ""
+        participants_clean = [
+            {
+                "name": str(p.get("fullName") or p.get("username") or p.get("phoneNumber") or p.get("id") or ""),
+                "handle": str(p.get("phoneNumber") or p.get("username") or ""),
+                "is_self": bool(p.get("isSelf")),
+            }
+            for p in participants_items
+            if isinstance(p, dict)
+        ]
+        return {
+            "chat_id": chat_id,
+            "title": chat_title,
+            "platform": platform,
+            "chat_type": str(chat.get("type") or chat.get("chatType") or "single"),
+            "unread_count": int(chat.get("unreadCount") or 0),
+            "is_muted": bool(chat.get("isMuted") or chat.get("muted")),
+            "is_archived": bool(chat.get("isArchived")),
+            "is_readonly": bool(chat.get("isReadOnly")),
+            "is_pinned": bool(chat.get("isPinned")),
+            "last_activity": str(chat.get("lastActivity") or ""),
+            "preview": preview_text,
+            "participants": participants_clean,
+        }
+
+    def search_chats(
+        self,
+        query: str = "",
+        platform: str = "all",
+        inbox: Optional[str] = None,
+        unread_only: bool = False,
+        chat_type: str = "any",
+        scope: str = "titles",
+        after: Optional[str] = None,
+        before: Optional[str] = None,
+        include_muted: bool = True,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Query Beeper's native GET /v1/chats/search with full filtering."""
+        if not self.access_token:
+            return []
+        try:
+            with self._client(10.0) as client:
+                acct_map, target_ids = self._resolve_platform_account_ids(client, platform=platform)
+                params: list[tuple[str, str]] = [
+                    ("limit", str(max(1, min(int(limit), 200)))),
+                    ("includeMuted", "true" if include_muted else "false"),
+                ]
+                for aid in target_ids:
+                    params.append(("accountIDs", aid))
+                if query and query.strip():
+                    params.append(("query", query.strip()))
+                    if scope in ("titles", "participants"):
+                        params.append(("scope", scope))
+                if inbox in ("primary", "low-priority", "archive"):
+                    params.append(("inbox", inbox))
+                if unread_only:
+                    params.append(("unreadOnly", "true"))
+                if chat_type in ("single", "group", "any"):
+                    params.append(("type", chat_type))
+                if after and after.strip():
+                    params.append(("lastActivityAfter", after.strip()))
+                if before and before.strip():
+                    params.append(("lastActivityBefore", before.strip()))
+
+                resp = client.get(
+                    f"{self.base_url}/v1/chats/search",
+                    headers=self._headers(),
+                    params=params,
+                )
+                if resp.status_code != 200:
+                    return []
+                payload = resp.json()
+                items = (
+                    payload.get("items") or payload.get("chats") or []
+                    if isinstance(payload, dict)
+                    else payload
+                )
+                if not isinstance(items, list):
+                    return []
+                results: list[dict[str, Any]] = []
+                for ch in items:
+                    if not isinstance(ch, dict):
+                        continue
+                    norm = self._normalize_chat_item(ch, acct_map)
+                    if norm["platform"] not in {"whatsapp", "telegram", "telegram_saved"}:
+                        continue
+                    results.append(norm)
+                return results[: max(1, int(limit))]
+        except Exception:
+            return []
+
+    def resolve_chat_id(
+        self,
+        chat_ref: str,
+        platform: str = "all",
+    ) -> Optional[dict[str, Any]]:
+        """Resolve a raw chat_id OR human chat title/participant name to a normalized chat dict."""
+        ref = (chat_ref or "").strip()
+        if not ref or not self.access_token:
+            return None
+        if ref.startswith("!") and ":" in ref:
+            try:
+                with self._client(8.0) as client:
+                    acct_map = self._load_account_networks(client)
+                    resp = client.get(
+                        f"{self.base_url}/v1/chats/{quote(ref, safe='')}",
+                        headers=self._headers(),
+                    )
+                if resp.status_code == 200 and isinstance(resp.json(), dict):
+                    return self._normalize_chat_item(resp.json(), acct_map)
+            except Exception:
+                pass
+            return {"chat_id": ref, "title": ref, "platform": "whatsapp"}
+
+        # Search primary + archive titles first, then participant names
+        candidates = self.search_chats(query=ref, platform=platform, scope="titles", include_muted=True, limit=15)
+        if not candidates:
+            candidates = self.search_chats(
+                query=ref, platform=platform, scope="participants", include_muted=True, limit=15
+            )
+        if not candidates:
+            return None
+        low = ref.lower()
+        exact = [c for c in candidates if c["title"].strip().lower() == low]
+        if exact:
+            non_arch = [c for c in exact if not c.get("is_archived")]
+            return non_arch[0] if non_arch else exact[0]
+        non_arch = [c for c in candidates if not c.get("is_archived")]
+        return non_arch[0] if non_arch else candidates[0]
+
+    def get_chat_history(
+        self,
+        chat_ref: str,
+        limit: int = 20,
+        platform: str = "all",
+    ) -> dict[str, Any]:
+        """Fetch the last `limit` messages for a specific chat (by name or chat_id) ordered oldest->newest."""
+        if not self.access_token:
+            return {"ok": False, "detail": "Missing Beeper access token.", "chat": None, "messages": []}
+        resolved = self.resolve_chat_id(chat_ref, platform=platform)
+        if not resolved or not resolved.get("chat_id"):
+            return {"ok": False, "detail": f"No Beeper chat matched '{chat_ref}'.", "chat": None, "messages": []}
+
+        chat_id = str(resolved["chat_id"])
+        target_limit = max(1, min(int(limit), 100))
+        encoded_chat_id = quote(chat_id, safe="")
+
+        try:
+            with self._client(12.0) as client:
+                acct_map = self._load_account_networks(client)
+                detail_resp = client.get(
+                    f"{self.base_url}/v1/chats/{encoded_chat_id}",
+                    headers=self._headers(),
+                    params={"maxParticipantCount": 100},
+                )
+                participant_by_id: dict[str, dict[str, Any]] = {}
+                chat_meta = resolved
+                if detail_resp.status_code == 200 and isinstance(detail_resp.json(), dict):
+                    raw_chat = detail_resp.json()
+                    chat_meta = self._normalize_chat_item(raw_chat, acct_map)
+                    p_items = ((raw_chat.get("participants") or {}).get("items") or [])
+                    participant_by_id = {
+                        str(p.get("id")): p
+                        for p in p_items
+                        if isinstance(p, dict) and p.get("id")
+                    }
+
+                collected: dict[str, dict[str, Any]] = {}
+                cursor_back: Optional[str] = None
+                max_pages = max(1, min(8, (target_limit // 15) + 2))
+                for _ in range(max_pages):
+                    params: dict[str, str] = {}
+                    if cursor_back:
+                        params["cursor"] = cursor_back
+                        params["direction"] = "before"
+                    resp = client.get(
+                        f"{self.base_url}/v1/chats/{encoded_chat_id}/messages",
+                        headers=self._headers(),
+                        params=params,
+                    )
+                    if resp.status_code != 200:
+                        break
+                    payload = resp.json()
+                    raw_msgs = (
+                        payload.get("items") or payload.get("messages") or []
+                        if isinstance(payload, dict)
+                        else payload
+                    )
+                    if not isinstance(raw_msgs, list) or not raw_msgs:
+                        break
+                    added = 0
+                    for m in raw_msgs:
+                        if not isinstance(m, dict):
+                            continue
+                        mid = str(m.get("id") or m.get("messageID") or "")
+                        if mid and mid not in collected:
+                            collected[mid] = m
+                            added += 1
+                    if len(collected) >= target_limit or not isinstance(payload, dict):
+                        break
+                    oldest = str(payload.get("oldestCursor") or "").strip()
+                    has_more = payload.get("hasMore")
+                    if not oldest or oldest == cursor_back or added == 0 or has_more is False:
+                        break
+                    cursor_back = oldest
+
+                ordered = sorted(collected.values(), key=_msg_order_key)[-target_limit:]
+                formatted: list[dict[str, Any]] = []
+                for m in ordered:
+                    text = _extract_message_text(m)
+                    if not text:
+                        continue
+                    att_label, att_mxc = _extract_attachment_info(m)
+                    sender_id = str(m.get("senderID") or "")
+                    part = participant_by_id.get(sender_id, {})
+                    sender_name = str(
+                        m.get("senderName")
+                        or part.get("fullName")
+                        or part.get("username")
+                        or chat_meta.get("title")
+                        or "Contact"
+                    )
+                    is_from_me = bool(m.get("isSender") or m.get("isFromMe") or part.get("isSelf"))
+                    formatted.append(
+                        {
+                            "message_id": str(m.get("id") or m.get("messageID") or ""),
+                            "timestamp": str(m.get("timestamp") or ""),
+                            "sender_name": "Me" if is_from_me else sender_name,
+                            "is_from_me": is_from_me,
+                            "text": text,
+                            "attachment_label": att_label,
+                            "attachment_url": att_mxc,
+                        }
+                    )
+                return {
+                    "ok": True,
+                    "detail": f"Loaded {len(formatted)} message(s) from {chat_meta['title']}.",
+                    "chat": chat_meta,
+                    "messages": formatted,
+                }
+        except Exception as exc:
+            return {"ok": False, "detail": f"Failed to load chat history ({exc.__class__.__name__}).", "chat": resolved, "messages": []}
+
+    def search_contacts(
+        self,
+        query: str,
+        platform: str = "all",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Search live WhatsApp/Telegram contacts via GET /v1/accounts/{accountID}/contacts."""
+        if not self.access_token or not query.strip():
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        try:
+            with self._client(10.0) as client:
+                acct_map, target_ids = self._resolve_platform_account_ids(client, platform=platform)
+                for aid in target_ids:
+                    net = acct_map.get(aid, aid)
+                    plat = normalize_platform(net, "", False)
+                    resp = client.get(
+                        f"{self.base_url}/v1/accounts/{quote(aid, safe='')}/contacts",
+                        headers=self._headers(),
+                        params={"query": query.strip()},
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    payload = resp.json()
+                    items = payload.get("items") if isinstance(payload, dict) else payload
+                    if not isinstance(items, list):
+                        continue
+                    for c in items:
+                        if not isinstance(c, dict):
+                            continue
+                        name = str(c.get("fullName") or c.get("username") or c.get("phoneNumber") or "").strip()
+                        handle = str(c.get("phoneNumber") or c.get("username") or c.get("email") or "").strip()
+                        key = (plat, (handle or name).lower())
+                        if not name or key in seen:
+                            continue
+                        seen.add(key)
+                        out.append(
+                            {
+                                "id": str(c.get("id") or ""),
+                                "name": name,
+                                "handle": handle,
+                                "platform": plat,
+                            }
+                        )
+                        if len(out) >= limit:
+                            return out
+        except Exception:
+            pass
+        return out[:limit]
 
     def _load_account_networks(self, client: httpx.Client) -> dict[str, str]:
         """Map Beeper accountID -> network name via GET /v1/accounts."""
@@ -687,20 +1082,60 @@ class BeeperClient:
 
         return new_messages, chat_snapshots, pending_cursors
 
-    def search_messages(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        """Query Beeper's live full-text search endpoint GET /v1/messages/search."""
-        if not self.access_token or not query.strip():
+    def search_messages(
+        self,
+        query: str = "",
+        limit: int = 10,
+        platform: str = "all",
+        chat_ids: Optional[list[str]] = None,
+        chat_type: Optional[str] = None,
+        sender: Optional[str] = None,
+        media_types: Optional[list[str]] = None,
+        date_after: Optional[str] = None,
+        date_before: Optional[str] = None,
+        include_muted: bool = True,
+        exclude_low_priority: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Query Beeper's live full-text search endpoint GET /v1/messages/search with filters & title resolution."""
+        has_filter = any([chat_ids, chat_type, sender, media_types, date_after, date_before])
+        if not self.access_token or (not query.strip() and not has_filter):
             return []
         try:
-            with self._client(6.0) as client:
+            with self._client(8.0) as client:
+                acct_map, target_ids = self._resolve_platform_account_ids(client, platform=platform)
+                params: list[tuple[str, str]] = [
+                    ("limit", str(max(1, min(int(limit), 50)))),
+                    ("includeMuted", "true" if include_muted else "false"),
+                    ("excludeLowPriority", "true" if exclude_low_priority else "false"),
+                ]
+                if query.strip():
+                    params.append(("query", query.strip()))
+                for aid in target_ids:
+                    params.append(("accountIDs", aid))
+                for cid in (chat_ids or []):
+                    if cid and cid.strip():
+                        params.append(("chatIDs", cid.strip()))
+                if chat_type in ("single", "group"):
+                    params.append(("chatType", chat_type))
+                if sender and sender.strip():
+                    params.append(("sender", sender.strip()))
+                for mt in (media_types or []):
+                    if mt in ("any", "video", "image", "link", "file"):
+                        params.append(("mediaTypes", mt))
+                if date_after and date_after.strip():
+                    params.append(("dateAfter", date_after.strip()))
+                if date_before and date_before.strip():
+                    params.append(("dateBefore", date_before.strip()))
+
                 resp = client.get(
                     f"{self.base_url}/v1/messages/search",
                     headers=self._headers(),
-                    params={"query": query.strip(), "limit": limit},
+                    params=params,
                 )
             if resp.status_code != 200:
                 return []
             payload = resp.json()
+            chats_map = payload.get("chats") if isinstance(payload, dict) and isinstance(payload.get("chats"), dict) else {}
             items = (
                 payload.get("items") or payload.get("messages") or []
                 if isinstance(payload, dict)
@@ -715,19 +1150,36 @@ class BeeperClient:
                 text = _extract_message_text(m)
                 if not text:
                     continue
-                chat_title = str(m.get("chatTitle") or m.get("chatID") or "Chat")
-                is_saved = bool(m.get("isSavedMessages") or m.get("isSelfChat"))
+                chat_id = str(m.get("chatID") or "")
+                chat_meta = chats_map.get(chat_id) if isinstance(chats_map.get(chat_id), dict) else {}
+                chat_title = str(
+                    m.get("chatTitle")
+                    or chat_meta.get("title")
+                    or chat_id
+                    or "Chat"
+                )
+                acct_id = str(m.get("accountID") or chat_meta.get("accountID") or "")
+                network = str(m.get("network") or chat_meta.get("network") or acct_map.get(acct_id) or acct_id)
+                is_saved = bool(
+                    m.get("isSavedMessages")
+                    or m.get("isSelfChat")
+                    or chat_meta.get("isSelf")
+                    or chat_meta.get("isSavedMessages")
+                )
+                att_label, att_mxc = _extract_attachment_info(m)
+                is_from_me = bool(m.get("isSender") or m.get("isFromMe"))
                 hits.append(
                     {
+                        "message_id": str(m.get("id") or m.get("messageID") or ""),
+                        "chat_id": chat_id,
                         "chat_title": chat_title,
-                        "sender_name": str(m.get("senderName") or m.get("senderID") or "Contact"),
+                        "sender_name": "Me" if is_from_me else str(m.get("senderName") or m.get("senderID") or "Contact"),
+                        "is_from_me": is_from_me,
                         "text": text,
                         "timestamp": str(m.get("timestamp") or ""),
-                        "platform": normalize_platform(
-                            str(m.get("accountID") or m.get("network") or ""),
-                            chat_title,
-                            is_saved,
-                        ),
+                        "platform": normalize_platform(network, chat_title, is_saved),
+                        "attachment_label": att_label,
+                        "attachment_url": att_mxc,
                     }
                 )
             return hits

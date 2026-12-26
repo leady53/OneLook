@@ -999,3 +999,317 @@ def test_precommit_sensitive_info_scanner_catches_leaks_and_clears_clean_files()
     ).encode("utf-8")
     assert scan_content("README.md", clean_doc) == []
 
+
+def test_beeper_v1_query_methods_signed_sort_key_and_token_info() -> None:
+    from app.integrations.beeper import _natural_sort_key
+
+    # Negative historical Beeper v4 sortKeys must sort strictly before positive sortKeys
+    assert _natural_sort_key("-3240") < _natural_sort_key("-71") < _natural_sort_key("90") < _natural_sort_key("100") < _natural_sort_key("356")
+
+    now = utc_now()
+    exp_ts = int((now + timedelta(days=5)).timestamp())
+    seen_requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.raw_path.split(b"?")[0].decode("ascii")
+        seen_requests.append((path, str(request.url.query.decode("ascii"))))
+        if path == "/oauth/userinfo":
+            return httpx.Response(200, json={"sub": "u1", "scope": "read", "exp": exp_ts, "token_use": "access"})
+        if path == "/v1/accounts":
+            return httpx.Response(
+                200,
+                json=[
+                    {"accountID": "matrix", "network": "Beeper"},
+                    {"accountID": "whatsapp.1", "network": "WhatsApp"},
+                    {"accountID": "telegram.1", "network": "Telegram"},
+                ],
+            )
+        if path == "/v1/chats/search":
+            return httpx.Response(
+                200,
+                json={
+                    "hasMore": False,
+                    "items": [
+                        {
+                            "id": "!wa-proj:beeper.local",
+                            "title": "Atlas Core Group",
+                            "accountID": "whatsapp.1",
+                            "network": "WhatsApp",
+                            "type": "group",
+                            "unreadCount": 2,
+                            "isArchived": False,
+                            "isMuted": False,
+                            "lastActivity": to_iso(now - timedelta(minutes=10)),
+                            "preview": {"text": "<b>Latest</b> status update"},
+                        },
+                        {
+                            "id": "!matrix-internal:beeper.local",
+                            "title": "Beeper Support",
+                            "accountID": "matrix",
+                            "network": "Beeper",
+                            "type": "single",
+                        },
+                    ],
+                },
+            )
+        if path == "/v1/chats/%21wa-proj%3Abeeper.local":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "!wa-proj:beeper.local",
+                    "title": "Atlas Core Group",
+                    "accountID": "whatsapp.1",
+                    "network": "WhatsApp",
+                    "type": "group",
+                    "participants": {
+                        "items": [
+                            {"id": "u-me", "fullName": "Self", "isSelf": True},
+                            {"id": "u-alex", "fullName": "Alex Tan", "phoneNumber": "+6590001111", "isSelf": False},
+                        ]
+                    },
+                },
+            )
+        if path == "/v1/chats/%21wa-proj%3Abeeper.local/messages":
+            return httpx.Response(
+                200,
+                json={
+                    "hasMore": False,
+                    "items": [
+                        {
+                            "id": "m-new",
+                            "sortKey": "356",
+                            "senderID": "u-alex",
+                            "timestamp": to_iso(now - timedelta(minutes=5)),
+                            "text": "<strong>Confirmed</strong> schedule",
+                            "attachments": [{"fileName": "plan.pdf", "srcURL": "mxc://beeper.local/plan123"}],
+                        },
+                        {
+                            "id": "m-old",
+                            "sortKey": "-71",
+                            "senderID": "u-me",
+                            "isSender": True,
+                            "timestamp": to_iso(now - timedelta(hours=1)),
+                            "text": "Checking cutover window",
+                        },
+                    ],
+                },
+            )
+        if path == "/v1/messages/search":
+            return httpx.Response(
+                200,
+                json={
+                    "chats": {
+                        "!wa-proj:beeper.local": {
+                            "id": "!wa-proj:beeper.local",
+                            "title": "Atlas Core Group",
+                            "accountID": "whatsapp.1",
+                            "network": "WhatsApp",
+                        }
+                    },
+                    "items": [
+                        {
+                            "id": "m-new",
+                            "chatID": "!wa-proj:beeper.local",
+                            "accountID": "whatsapp.1",
+                            "senderName": "Alex Tan",
+                            "timestamp": to_iso(now - timedelta(minutes=5)),
+                            "text": "Invoice PDF attached",
+                            "attachments": [{"fileName": "invoice.pdf", "srcURL": "mxc://beeper.local/inv1"}],
+                        }
+                    ],
+                },
+            )
+        if path == "/v1/accounts/whatsapp.1/contacts":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": "c1", "fullName": "Alex Tan", "phoneNumber": "+6590001111"}]},
+            )
+        if path == "/v1/accounts/telegram.1/contacts":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": "c2", "fullName": "Alex TG", "username": "alextg"}]},
+            )
+        return httpx.Response(404)
+
+    bclient = BeeperClient("http://127.0.0.1:23373", "tok", transport=httpx.MockTransport(handler))
+
+    # Token info reports draft-only enforcement & <7d expiry warning
+    tinfo = bclient.get_token_info()
+    assert tinfo["available"] is True
+    assert tinfo["scope"] == "read"
+    assert tinfo["draft_only_enforced"] is True
+    assert tinfo["expiring_soon"] is True
+
+    # search_chats filters out matrix/Beeper rooms and cleans preview HTML
+    chats = bclient.search_chats(query="Atlas", unread_only=True, chat_type="group")
+    assert len(chats) == 1
+    assert chats[0]["title"] == "Atlas Core Group"
+    assert chats[0]["preview"] == "Latest status update"
+
+    # get_chat_history resolves by name, orders signed sortKeys chronologically, cleans HTML, exposes attachment URL
+    hist = bclient.get_chat_history("Atlas Core Group", limit=10)
+    assert hist["ok"] is True
+    assert [m["message_id"] for m in hist["messages"]] == ["m-old", "m-new"]
+    assert hist["messages"][0]["sender_name"] == "Me"
+    assert hist["messages"][1]["sender_name"] == "Alex Tan"
+    assert hist["messages"][1]["text"] == "Confirmed schedule"
+    assert hist["messages"][1]["attachment_url"] == "mxc://beeper.local/plan123"
+
+    # search_messages resolves chat_title from payload['chats'] and forwards structured filters
+    hits = bclient.search_messages(
+        query="invoice",
+        platform="whatsapp",
+        chat_ids=["!wa-proj:beeper.local"],
+        sender="others",
+        media_types=["file"],
+        date_after="2026-12-01T00:00:00Z",
+    )
+    assert len(hits) == 1
+    assert hits[0]["chat_title"] == "Atlas Core Group"
+    assert hits[0]["attachment_label"] == "invoice.pdf"
+    search_qs = [q for p, q in seen_requests if p == "/v1/messages/search"][-1]
+    assert "mediaTypes=file" in search_qs
+    assert "sender=others" in search_qs
+    assert "dateAfter=2026-12-01T00%3A00%3A00Z" in search_qs
+
+    # search_contacts queries both WA and TG accounts cleanly
+    contacts = bclient.search_contacts("Alex", platform="all")
+    assert len(contacts) == 2
+    assert {c["platform"] for c in contacts} == {"whatsapp", "telegram"}
+
+
+def test_cli_beeper_queries_contacts_projects_mute_and_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app import cli as cli_mod
+
+    data_dir = tmp_path / "cli_beeper_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("ONELOOK_DATA_DIR", str(data_dir))
+    save_settings(AppSettings(demo_mode=False, timezone="UTC"))
+
+    class FakeBeeper:
+        def health_check(self) -> tuple[bool, str]:
+            return True, "Connected to Beeper Desktop API"
+
+        def get_token_info(self) -> dict:
+            return {
+                "available": True,
+                "scope": "read",
+                "draft_only_enforced": True,
+                "expires_at": "2027-01-25T00:00:00+00:00",
+                "days_remaining": 29.5,
+                "expiring_soon": False,
+            }
+
+        def mcp_endpoint_url(self) -> str:
+            return "http://127.0.0.1:23373/v0/mcp"
+
+        def search_chats(self, **kwargs) -> list[dict]:
+            return [
+                {
+                    "chat_id": "!chat-1:beeper.local",
+                    "title": "Design Sync",
+                    "platform": "whatsapp",
+                    "chat_type": "group",
+                    "unread_count": 3,
+                    "is_muted": False,
+                    "is_archived": False,
+                    "preview": "Deck ready",
+                }
+            ]
+
+        def resolve_chat_id(self, chat_ref: str, platform: str = "all") -> dict:
+            return {"chat_id": "!chat-1:beeper.local", "title": "Design Sync", "platform": "whatsapp"}
+
+        def get_chat_history(self, chat_ref: str, limit: int = 20, platform: str = "all") -> dict:
+            return {
+                "ok": True,
+                "detail": "Loaded 1 message(s).",
+                "chat": {"chat_id": "!chat-1:beeper.local", "title": "Design Sync", "platform": "whatsapp"},
+                "messages": [
+                    {
+                        "message_id": "m1",
+                        "timestamp": "2026-12-26T02:00:00Z",
+                        "sender_name": "Dana",
+                        "is_from_me": False,
+                        "text": "Deck ready for review",
+                        "attachment_label": "deck.pdf",
+                        "attachment_url": "mxc://beeper.local/deck1",
+                    }
+                ],
+            }
+
+        def search_messages(self, **kwargs) -> list[dict]:
+            return [
+                {
+                    "message_id": "m1",
+                    "chat_id": "!chat-1:beeper.local",
+                    "chat_title": "Design Sync",
+                    "sender_name": "Dana",
+                    "text": "Deck ready for review",
+                    "timestamp": "2026-12-26T02:00:00Z",
+                    "platform": "whatsapp",
+                }
+            ]
+
+        def search_contacts(self, query: str, platform: str = "all", limit: int = 20) -> list[dict]:
+            return [{"id": "c1", "name": "Dana Lim", "handle": "+6590001111", "platform": "whatsapp"}]
+
+        def focus_draft(self, chat_id: str, draft_text: str = "", message_id=None) -> tuple[bool, str]:
+            return True, f"Opened draft in {chat_id}"
+
+        def download_asset(self, url: str) -> str:
+            return "/tmp/deck.pdf"
+
+    monkeypatch.setattr(cli_mod, "build_beeper_client", lambda settings: FakeBeeper())
+
+    # 1. Settings update + verify
+    assert cli_mod.main(["settings", "set", "--timezone", "Asia/Singapore", "--default-stale-days", "4"]) == 0
+    assert json.loads(capsys.readouterr().out)["timezone"] == "Asia/Singapore"
+
+    # 2. Contact add / list / lookup / remove
+    assert cli_mod.main(["contact", "add", "Dana Lim", "--platform", "whatsapp", "--tier", "1"]) == 0
+    ct = json.loads(capsys.readouterr().out)
+    assert ct["priority_tier"] == 1
+    assert cli_mod.main(["contact", "lookup", "Dana", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["contacts"][0]["name"] == "Dana Lim"
+    assert cli_mod.main(["contact", "remove", str(ct["id"])]) == 0
+    capsys.readouterr()
+
+    # 3. Project add / list
+    assert cli_mod.main(["project", "add", "Launch Q1", "--keywords", "launch,deck", "--chats", "Design Sync"]) == 0
+    proj = json.loads(capsys.readouterr().out)
+    assert proj["name"] == "Launch Q1"
+
+    # 4. Live Beeper queries: chats, history, filtered search, focus-draft by chat name, asset download
+    assert cli_mod.main(["chats", "--unread", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["chats"][0]["title"] == "Design Sync"
+
+    assert cli_mod.main(["history", "Design Sync", "--limit", "5", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["messages"][0]["attachment_url"] == "mxc://beeper.local/deck1"
+
+    assert cli_mod.main(["search", "--media", "file", "--chat", "Design Sync", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["hits"][0]["chat_title"] == "Design Sync"
+
+    assert cli_mod.main(["focus-draft", "--chat", "Design Sync", "--text", "Looks great!", "--json"]) == 0
+    fd = json.loads(capsys.readouterr().out)
+    assert fd["ok"] is True and fd["chat_id"] == "!chat-1:beeper.local"
+
+    assert cli_mod.main(["asset", "download", "mxc://beeper.local/deck1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["local_path"] == "/tmp/deck.pdf"
+
+    # 5. Mute / unmute chat + doctor token info
+    assert cli_mod.main(["mute", "Promo Bot"]) == 0
+    capsys.readouterr()
+    assert cli_mod.main(["settings", "show", "--json"]) == 0
+    assert "Promo Bot" in json.loads(capsys.readouterr().out)["ignored_chats"]
+    assert cli_mod.main(["unmute", "Promo Bot"]) == 0
+    capsys.readouterr()
+
+    assert cli_mod.main(["doctor", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["beeper"]["token"]["draft_only_enforced"] is True
+    assert doc["beeper"]["token"]["days_remaining"] == 29.5
+
+
