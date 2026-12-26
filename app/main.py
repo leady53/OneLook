@@ -554,6 +554,19 @@ def create_app(
             payload["follow_ups"] = db.list_follow_ups(include_done=True)
         return payload
 
+    @app.post("/api/reset-live")
+    def reset_live() -> dict[str, Any]:
+        """Clear seeded demo data and switch runtime cleanly to Live Beeper mode."""
+        db.clear_all_data()
+        current = load_settings()
+        updated = current.model_copy(update={"demo_mode": False})
+        save_settings(updated)
+        return {
+            "ok": True,
+            "detail": "Cleared demo data and switched to Live Beeper mode.",
+            "dashboard": _build_dashboard_payload(db, cal, scheduler_ctrl),
+        }
+
     @app.get("/api/settings")
     def get_settings() -> dict[str, Any]:
         return {"settings": load_settings().model_dump()}

@@ -871,6 +871,17 @@ function initEvents() {
       `Beeper: ${diag.beeper.detail} | MTProto: ${diag.telegram_mtproto.label} | Calendar: ${diag.calendar.label} | AI: ${diag.ai_engine} | SQLite: ${diag.sqlite.journal_mode} (FTS5=${diag.sqlite.fts5_enabled}, ${diag.sqlite.archived_messages} msgs) | 24/7 scheduler: ${diag.scheduler_active}`;
   });
 
+  document.getElementById("resetLiveBtn").addEventListener("click", async () => {
+    if (!window.confirm("Clear all demo contacts, projects, follow-ups, and chats and switch cleanly to Live Beeper mode?")) {
+      return;
+    }
+    const res = await apiFetch("/api/reset-live", { method: "POST" });
+    state.selectedProjectId = null;
+    renderAll(res.dashboard);
+    renderManageLists(res.dashboard);
+    showToast(res.detail || "Cleared demo data and switched to Live mode");
+  });
+
   document.getElementById("checkinCloseBtn").addEventListener("click", () => document.getElementById("checkinDialog").close());
   document.getElementById("checkinDoneBtn").addEventListener("click", () => document.getElementById("checkinDialog").close());
 

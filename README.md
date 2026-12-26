@@ -60,7 +60,7 @@ OneLook Backend (FastAPI + SQLite WAL + FTS5 + Unified CLI `python -m app.cli`)
    Open **http://127.0.0.1:8000**.
 
 3. **Connect Live Beeper Desktop (Free tier: up to 5 accounts, 1 per network):**
-   - In Beeper Desktop → **Settings → Developers → Beeper Desktop API**, enable **Start on launch** and copy your Access Token.
+   - In Beeper Desktop → **Settings → Integrations → Beeper Desktop API** (older builds: *Settings → Developers*), toggle **Allow connections** ON, click **`+`** next to **Approved connections** (leave *Sensitive actions* OFF for draft-only safety), and copy your Access Token.
    - Store the token in your OS vault (macOS Keychain / Windows Credential Manager):
      ```bash
      # macOS

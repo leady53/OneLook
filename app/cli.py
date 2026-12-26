@@ -170,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     p_doc = sub.add_parser("doctor", help="Check connector health, AI subscription engine, SQLite, and vault")
     p_doc.add_argument("--json", action="store_true", dest="as_json")
 
+    sub.add_parser("reset-live", help="Clear seeded demo data and switch cleanly to Live Beeper mode")
+
     p_sec = sub.add_parser("secrets", help="Manage OS vault secrets (delegates to app.cli_secrets)")
     p_sec.add_argument("rest", nargs=argparse.REMAINDER)
 
@@ -417,6 +419,15 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(f"[OK] Removed calendar event #{args.id}: {rm['title']}")
             return 0
+
+    if args.command == "reset-live":
+        from app.config import save_settings
+
+        db.clear_all_data()
+        updated = settings.model_copy(update={"demo_mode": False})
+        save_settings(updated)
+        print("[OK] Cleared demo data and switched settings to Live Beeper mode (demo_mode=False).")
+        return 0
 
     if args.command == "doctor":
         diag = run_doctor(db)

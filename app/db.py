@@ -455,11 +455,33 @@ class Database:
                 (lock_name, pid),
             )
 
-    def seed_demo_data_if_empty(self) -> bool:
-        """Populate realistic WhatsApp + Telegram Saved Messages + Project + Calendar data once."""
+    def clear_all_data(self) -> None:
+        """Remove all seeded demo or runtime records cleanly so the user can start fresh in Live Mode."""
+        with self.connect() as conn:
+            for tbl in (
+                "follow_ups",
+                "timeline_events",
+                "priority_chats",
+                "calendar_events",
+                "messages",
+                "sync_cursors",
+                "sync_runs",
+                "projects",
+                "contacts",
+            ):
+                conn.execute(f"DELETE FROM {tbl}")
+
+    def seed_demo_data_if_empty(self, force: bool = False) -> bool:
+        """Populate realistic WhatsApp + Telegram Saved Messages + Project + Calendar data once (Demo Mode only)."""
+        if not force:
+            from app.config import load_settings
+
+            if not load_settings().demo_mode:
+                return False
         with self.connect() as conn:
             count = conn.execute("SELECT COUNT(*) FROM contacts").fetchone()[0]
-            if count > 0:
+            runs = conn.execute("SELECT COUNT(*) FROM sync_runs").fetchone()[0]
+            if count > 0 or runs > 0:
                 return False
 
             now = utc_now()

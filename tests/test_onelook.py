@@ -15,7 +15,7 @@ from app.cli import main as cli_main
 from app.config import AppSettings, save_settings
 from app.db import Database, compute_priority_score, to_iso, utc_now
 from app.integrations.ai_engine import AIEngine, _extract_json_block, _parse_time_expression
-from app.integrations.beeper import BeeperClient
+from app.integrations.beeper import BeeperClient, _natural_sort_key, normalize_platform
 from app.integrations.gcal import CalendarService, normalize_gcal_span
 from app.main import create_app
 from app.services.chat_assistant import ChatAssistantService
@@ -382,6 +382,117 @@ def test_beeper_v1_pagination_assets_focus_and_search_platform_fix(
     assert pending2[room_wa]["cursor_token"] == "cur-wa-3"
 
 
+def test_beeper_v4_live_quirks_matrix_exclusion_natural_sort_and_preview_fast_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Beeper internal Matrix self-rooms must NEVER be tagged as telegram_saved
+    assert normalize_platform("Beeper", "Note to Self", True) == "beeper"
+    assert normalize_platform("matrix", "Beeper Support", True) == "beeper"
+    assert normalize_platform("Telegram", "Telegram Saved Messages", False) == "telegram_saved"
+    assert normalize_platform("Telegram", "Saved Messages", True) == "telegram_saved"
+
+    # 2. Unpadded numeric sortKeys ('90' < '100' < '3414') sort naturally
+    assert _natural_sort_key("90") < _natural_sort_key("100") < _natural_sort_key("3414")
+
+    # 3. Preview fast-skip avoids /messages HTTP calls when unchanged, and archived chats are skipped
+    data_dir = tmp_path / "beeper_v4_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("ONELOOK_DATA_DIR", str(data_dir))
+    db = Database(db_path=data_dir / "onelook.db")
+    settings = AppSettings(demo_mode=False, ignore_muted_groups=True)
+
+    now = utc_now()
+    msg_fetch_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal msg_fetch_count
+        path = request.url.raw_path.split(b"?")[0].decode("ascii")
+        if path == "/v1/accounts":
+            return httpx.Response(
+                200,
+                json=[
+                    {"accountID": "matrix", "network": "Beeper"},
+                    {"accountID": "whatsapp.1", "network": "WhatsApp"},
+                ],
+            )
+        if path == "/v1/chats":
+            return httpx.Response(
+                200,
+                json={
+                    "hasMore": False,
+                    "items": [
+                        {
+                            "id": "!wa-active:beeper.local",
+                            "title": "Active Client",
+                            "accountID": "whatsapp.1",
+                            "network": "WhatsApp",
+                            "type": "single",
+                            "isArchived": False,
+                            "isLowPriority": False,
+                            "lastActivity": to_iso(now - timedelta(minutes=2)),
+                            "unreadCount": 1,
+                            "preview": {
+                                "id": "m-100",
+                                "sortKey": "100",
+                                "timestamp": to_iso(now - timedelta(minutes=2)),
+                                "text": "Latest msg",
+                            },
+                        },
+                        {
+                            "id": "!wa-archived:beeper.local",
+                            "title": "Old Archived Chat",
+                            "accountID": "whatsapp.1",
+                            "network": "WhatsApp",
+                            "type": "single",
+                            "isArchived": True,
+                            "lastActivity": to_iso(now - timedelta(minutes=1)),
+                        },
+                    ],
+                },
+            )
+        if path == "/v1/chats/%21wa-active%3Abeeper.local/messages":
+            msg_fetch_count += 1
+            return httpx.Response(
+                200,
+                json={
+                    "newestCursor": "100",
+                    "hasMore": False,
+                    "items": [
+                        {
+                            "id": "m-90",
+                            "sortKey": "90",
+                            "senderName": "Active Client",
+                            "timestamp": to_iso(now - timedelta(minutes=5)),
+                            "text": "Earlier message",
+                        },
+                        {
+                            "id": "m-100",
+                            "sortKey": "100",
+                            "senderName": "Active Client",
+                            "timestamp": to_iso(now - timedelta(minutes=2)),
+                            "text": "Latest msg",
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    bclient = BeeperClient("http://127.0.0.1:23373", "tok", transport=httpx.MockTransport(handler))
+    msgs, snaps, cursors = bclient.fetch_delta(db, settings)
+    assert len(snaps) == 1
+    assert snaps[0]["chat_title"] == "Active Client"
+    assert cursors["!wa-active:beeper.local"]["last_message_id"] == "m-100"
+    assert cursors["!wa-active:beeper.local"]["last_sort_key"] == "100"
+    assert msg_fetch_count == 1
+
+    # Commit cursors, then run second fetch_delta: preview matches -> 0 HTTP /messages calls!
+    db.set_sync_cursors_batch(cursors)
+    msgs2, snaps2, cursors2 = bclient.fetch_delta(db, settings)
+    assert msgs2 == []
+    assert snaps2 == []
+    assert msg_fetch_count == 1
+
+
 def test_cli_antigravity_remote_pipeline_fts5_and_auto_resolution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -739,6 +850,16 @@ def test_live_scheduler_toggle_sqlite_wal_lock_and_doctor_endpoint(client: TestC
     off_resp = client.put("/api/settings", json={"scheduled_sync_enabled": False})
     assert off_resp.status_code == 200
     assert off_resp.json()["system_status"]["scheduler_active"] is False
+
+    # Clear demo data & switch to Live Mode must wipe demo rows and prevent re-seeding
+    reset_resp = client.post("/api/reset-live")
+    assert reset_resp.status_code == 200
+    reset_dash = reset_resp.json()["dashboard"]
+    assert reset_dash["settings"]["demo_mode"] is False
+    assert reset_dash["contacts"] == []
+    assert reset_dash["projects"] == []
+    assert reset_dash["follow_ups"] == []
+    assert db.seed_demo_data_if_empty() is False
 
 
 def test_chunked_vault_secrets_and_wal_safe_migration_bundle_round_trip(

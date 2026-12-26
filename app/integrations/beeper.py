@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Optional
@@ -8,7 +9,7 @@ from urllib.parse import quote
 import httpx
 
 from app.config import AppSettings, get_app_secret
-from app.db import Database, to_iso, utc_now
+from app.db import Database, parse_iso, to_iso, utc_now
 
 
 @dataclass
@@ -29,18 +30,41 @@ class IncomingMessage:
     attachment_local_path: str = ""
 
 
+def _natural_sort_key(value: str) -> tuple[tuple[int, int | str], ...]:
+    """
+    Parse Beeper unpadded numeric sortKeys (e.g. '90', '100', '3414', '1798181735000:166')
+    into natural comparison tuples so '90' < '100' sorts chronologically rather than lexicographically.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return ()
+    parts = re.split(r"(\d+)", raw)
+    tokens: list[tuple[int, int | str]] = []
+    for p in parts:
+        if not p:
+            continue
+        if p.isdigit():
+            tokens.append((0, int(p)))
+        else:
+            tokens.append((1, p))
+    return tuple(tokens)
+
+
 def normalize_platform(network_name: str, chat_title: str, is_self_chat: bool) -> str:
     """Normalize Beeper network/accountID strings into OneLook platform tags."""
-    net = (network_name or "").lower()
+    net = (network_name or "").strip().lower()
     title = (chat_title or "").strip().lower()
-    saved_titles = {"saved messages", "notes to self", "note to self"}
+    saved_titles = {"saved messages", "telegram saved messages", "notes to self", "note to self"}
+    # Explicitly exclude Beeper's internal Matrix/Beeper rooms from Telegram Saved Messages
+    if net in {"beeper", "matrix"}:
+        return "beeper"
     if "telegram" in net and (is_self_chat or title in saved_titles):
         return "telegram_saved"
     if "telegram" in net:
         return "telegram"
     if "whatsapp" in net:
         return "whatsapp"
-    if is_self_chat or title in saved_titles:
+    if title in saved_titles:
         return "telegram_saved"
     return net or "whatsapp"
 
@@ -70,6 +94,13 @@ def _extract_message_text(msg: dict[str, Any]) -> str:
     if label:
         return f"[Attachment: {label}]"
     return ""
+
+
+def _msg_order_key(m: dict[str, Any]) -> tuple[str, tuple[tuple[int, int | str], ...]]:
+    """Chronological sort key combining ISO timestamp with natural numeric Beeper sortKey."""
+    ts = str(m.get("timestamp") or "")
+    skey = _natural_sort_key(str(m.get("sortKey") or ""))
+    return (ts, skey)
 
 
 class BeeperClient:
@@ -111,7 +142,7 @@ class BeeperClient:
             return False, f"Beeper Desktop unreachable ({exc.__class__.__name__})"
 
     def _load_account_networks(self, client: httpx.Client) -> dict[str, str]:
-        """Best-effort map of Beeper accountID -> network name via GET /v1/accounts."""
+        """Map Beeper accountID -> network name via GET /v1/accounts."""
         mapping: dict[str, str] = {}
         try:
             resp = client.get(f"{self.base_url}/v1/accounts", headers=self._headers())
@@ -132,17 +163,26 @@ class BeeperClient:
             pass
         return mapping
 
-    def _list_chats_paginated(self, client: httpx.Client, max_pages: int = 4, page_limit: int = 50) -> list[dict[str, Any]]:
-        """Paginate GET /v1/chats using cursor tokens so active chats past #40 are never truncated."""
+    def _list_chats_paginated(
+        self,
+        client: httpx.Client,
+        target_account_ids: Optional[list[str]] = None,
+        max_pages: int = 3,
+        page_limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Paginate GET /v1/chats filtered to WhatsApp + Telegram accountIDs."""
         all_chats: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         cursor: Optional[str] = None
 
         for _ in range(max_pages):
-            params: dict[str, Any] = {"limit": page_limit}
+            params: list[tuple[str, str]] = [("limit", str(page_limit))]
+            if target_account_ids:
+                for aid in target_account_ids:
+                    params.append(("accountIDs", aid))
             if cursor:
-                params["cursor"] = cursor
-                params["direction"] = "before"
+                params.append(("cursor", cursor))
+                params.append(("direction", "before"))
             resp = client.get(
                 f"{self.base_url}/v1/chats",
                 headers=self._headers(),
@@ -183,7 +223,7 @@ class BeeperClient:
         max_pages: int = 4,
     ) -> tuple[list[dict[str, Any]], str]:
         """
-        Fetch messages for one chat using Beeper /v1 cursor pagination.
+        Fetch messages for one chat using Beeper /v1 cursor pagination (`cursor` + `direction`).
         Returns (chronologically_ordered_messages, latest_newest_cursor_token).
         """
         collected: dict[str, dict[str, Any]] = {}
@@ -191,6 +231,7 @@ class BeeperClient:
         saved_cursor_token = (cursor_info or {}).get("cursor_token", "").strip()
         saved_msg_id = (cursor_info or {}).get("last_message_id", "").strip()
         saved_sort_key = (cursor_info or {}).get("last_sort_key", "").strip()
+        saved_skey_nat = _natural_sort_key(saved_sort_key)
 
         # Path 1: Forward cursor pagination (`direction="after"`) when we have a Beeper cursor token
         if saved_cursor_token:
@@ -199,7 +240,7 @@ class BeeperClient:
                 resp = client.get(
                     f"{self.base_url}/v1/chats/{encoded_chat_id}/messages",
                     headers=self._headers(),
-                    params={"limit": 50, "cursor": cursor, "direction": "after"},
+                    params={"cursor": cursor, "direction": "after"},
                 )
                 if resp.status_code != 200:
                     break
@@ -228,16 +269,13 @@ class BeeperClient:
                 if not nxt or nxt == cursor or new_in_page == 0 or has_more is False:
                     break
                 cursor = nxt
-            ordered = sorted(
-                collected.values(),
-                key=lambda m: (str(m.get("sortKey") or ""), str(m.get("timestamp") or "")),
-            )
+            ordered = sorted(collected.values(), key=_msg_order_key)
             return ordered, latest_newest_cursor or saved_cursor_token
 
         # Path 2: Latest page + backward pagination until saved_msg_id / saved_sort_key is found
         cursor_back: Optional[str] = None
         for page_idx in range(max_pages):
-            params: dict[str, Any] = {"limit": 50}
+            params: dict[str, Any] = {}
             if cursor_back:
                 params["cursor"] = cursor_back
                 params["direction"] = "before"
@@ -264,15 +302,14 @@ class BeeperClient:
                 if not isinstance(m, dict):
                     continue
                 mid = str(m.get("id") or m.get("messageID") or "")
-                skey = str(m.get("sortKey") or "")
+                skey_nat = _natural_sort_key(str(m.get("sortKey") or ""))
                 if mid and mid not in collected:
                     collected[mid] = m
                     new_in_page += 1
                 if (saved_msg_id and mid == saved_msg_id) or (
-                    saved_sort_key and skey and skey <= saved_sort_key
+                    saved_skey_nat and skey_nat and skey_nat <= saved_skey_nat
                 ):
                     found_boundary = True
-            # On initial sync (no prior cursor) or once boundary is located, stop paging backward
             if cursor_info is None or found_boundary or not isinstance(payload, dict):
                 break
             oldest = str(payload.get("oldestCursor") or "").strip()
@@ -281,10 +318,7 @@ class BeeperClient:
                 break
             cursor_back = oldest
 
-        ordered = sorted(
-            collected.values(),
-            key=lambda m: (str(m.get("sortKey") or ""), str(m.get("timestamp") or "")),
-        )
+        ordered = sorted(collected.values(), key=_msg_order_key)
         return ordered, latest_newest_cursor
 
     def download_asset(self, mxc_url: str, client: Optional[httpx.Client] = None) -> str:
@@ -359,11 +393,17 @@ class BeeperClient:
         db: Database,
         settings: AppSettings,
         skip_platforms: Optional[set[str]] = None,
+        initial_lookback_days: int = 14,
+        max_initial_chats: int = 40,
     ) -> tuple[list[IncomingMessage], list[dict[str, Any]], dict[str, dict[str, str]]]:
         """
-        Pull only new messages newer than each chat's sync cursor using /v1 cursor pagination.
-        Returns (new_messages, chat_snapshots, pending_cursors) WITHOUT writing cursors
-        to SQLite so callers commit cursors atomically after persistence succeeds.
+        Pull only new messages newer than each chat's sync cursor using Beeper /v1.
+        Optimizations verified against Beeper Desktop v4.3.x:
+          - Filters `/v1/chats` to WhatsApp + Telegram accountIDs (excludes Beeper internal Matrix rooms)
+          - Skips archived / low-priority chats unless linked to a tracked project
+          - Fast-skips unchanged chats via `chat.preview.id` / `chat.preview.sortKey` (0 extra HTTP calls!)
+          - Sorts unpadded numeric `sortKey` naturally (`'90' < '100'`)
+          - Bounds cold-start first sync to recent/active chats so Day-1 sync stays fast
         """
         skip = skip_platforms or set()
         projects = db.list_projects()
@@ -372,28 +412,39 @@ class BeeperClient:
             for p in projects
             for name in p.get("linked_chats", [])
         }
+        cutoff_dt = utc_now() - timedelta(days=initial_lookback_days)
 
         new_messages: list[IncomingMessage] = []
         chat_snapshots: list[dict[str, Any]] = []
         pending_cursors: dict[str, dict[str, str]] = {}
+        cold_chats_fetched = 0
 
         with self._client(12.0) as client:
             acct_map = self._load_account_networks(client)
-            chats = self._list_chats_paginated(client)
+            target_account_ids = [
+                aid
+                for aid, net in acct_map.items()
+                if any(p in net.lower() for p in ("whatsapp", "telegram"))
+            ]
+            chats = self._list_chats_paginated(
+                client,
+                target_account_ids=target_account_ids or None,
+            )
 
             for chat in chats:
                 chat_id = str(chat.get("id") or chat.get("chatID") or "")
                 if not chat_id:
                     continue
                 chat_title = str(chat.get("title") or chat.get("name") or "Chat")
+                is_linked = chat_title.lower() in linked_chat_names
+                is_archived = bool(chat.get("isArchived"))
+                is_low_priority = bool(chat.get("isLowPriority"))
                 is_muted = bool(chat.get("isMuted") or chat.get("muted"))
                 is_group = str(chat.get("type") or chat.get("chatType") or "").lower() == "group"
-                if (
-                    settings.ignore_muted_groups
-                    and is_group
-                    and is_muted
-                    and chat_title.lower() not in linked_chat_names
-                ):
+
+                if (is_archived or is_low_priority) and not is_linked:
+                    continue
+                if settings.ignore_muted_groups and is_group and is_muted and not is_linked:
                     continue
 
                 participants_obj = chat.get("participants") or {}
@@ -419,8 +470,33 @@ class BeeperClient:
                 if platform not in {"telegram_saved", "telegram", "whatsapp"} or platform in skip:
                     continue
 
-                encoded_chat_id = quote(chat_id, safe="")
                 cursor_info = db.get_sync_cursor_info(chat_id)
+                preview = chat.get("preview") if isinstance(chat.get("preview"), dict) else None
+                unread = int(chat.get("unreadCount") or 0)
+
+                # Fast-skip unchanged chats without making an HTTP /messages call!
+                if cursor_info is not None and preview is not None:
+                    prev_id = str(preview.get("id") or preview.get("messageID") or "").strip()
+                    prev_skey = str(preview.get("sortKey") or "").strip()
+                    saved_mid = (cursor_info.get("last_message_id") or "").strip()
+                    saved_skey = (cursor_info.get("last_sort_key") or "").strip()
+                    if (prev_id and saved_mid and prev_id == saved_mid) or (
+                        prev_skey
+                        and saved_skey
+                        and _natural_sort_key(prev_skey) <= _natural_sort_key(saved_skey)
+                    ):
+                        continue
+
+                # Cold-start guard: skip dormant/old chats on first sync unless pinned/unread/linked/Saved
+                if cursor_info is None and not (is_linked or unread > 0 or chat.get("isPinned") or platform == "telegram_saved"):
+                    last_act = parse_iso(str(chat.get("lastActivity") or ""))
+                    if last_act is not None and last_act < cutoff_dt:
+                        continue
+                    if cold_chats_fetched >= max_initial_chats:
+                        continue
+                    cold_chats_fetched += 1
+
+                encoded_chat_id = quote(chat_id, safe="")
                 ordered, newest_cursor_token = self._fetch_chat_messages_paginated(
                     client, encoded_chat_id, cursor_info
                 )
@@ -428,17 +504,21 @@ class BeeperClient:
                     continue
 
                 saved_mid = (cursor_info or {}).get("last_message_id", "").strip()
-                saved_skey = (cursor_info or {}).get("last_sort_key", "").strip()
+                saved_skey_nat = _natural_sort_key((cursor_info or {}).get("last_sort_key", "").strip())
 
                 unseen: list[dict[str, Any]] = []
                 if cursor_info is None:
-                    unseen = ordered[-5:]
+                    unseen = ordered[-3:]
                 elif cursor_info.get("cursor_token"):
-                    # Forward cursor already returns strictly newer items; still dedupe boundary message
                     unseen = [
                         m
                         for m in ordered
                         if str(m.get("id") or m.get("messageID") or "") != saved_mid
+                        and (
+                            not saved_skey_nat
+                            or not _natural_sort_key(str(m.get("sortKey") or ""))
+                            or _natural_sort_key(str(m.get("sortKey") or "")) > saved_skey_nat
+                        )
                     ]
                 else:
                     found_cursor = False
@@ -450,21 +530,20 @@ class BeeperClient:
                         if found_cursor:
                             unseen.append(m)
                     if not found_cursor:
-                        if saved_skey:
+                        if saved_skey_nat:
                             unseen = [
                                 m
                                 for m in ordered
-                                if str(m.get("sortKey") or "") > saved_skey
+                                if _natural_sort_key(str(m.get("sortKey") or "")) > saved_skey_nat
                             ]
                         else:
-                            unseen = ordered[-5:]
+                            unseen = ordered[-3:]
 
                 latest_msg = ordered[-1]
                 latest_id = str(latest_msg.get("id") or latest_msg.get("messageID") or "")
                 latest_skey = str(latest_msg.get("sortKey") or "")
                 latest_text = _extract_message_text(latest_msg)
                 latest_ts = str(latest_msg.get("timestamp") or to_iso(utc_now()))
-                unread = int(chat.get("unreadCount") or 0)
 
                 non_self_participant = next(
                     (
@@ -576,7 +655,6 @@ class BeeperClient:
                 if not text:
                     continue
                 chat_title = str(m.get("chatTitle") or m.get("chatID") or "Chat")
-                # Fix: isSender means 'sent by me in any chat', NOT 'Saved Messages self-chat'
                 is_saved = bool(m.get("isSavedMessages") or m.get("isSelfChat"))
                 hits.append(
                     {
