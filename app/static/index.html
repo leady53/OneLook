@@ -298,16 +298,14 @@
                 <input id="timezoneInput" type="text" class="text-input" placeholder="Asia/Singapore">
               </label>
             </div>
-            <div class="field-row">
-              <label class="field">
-                <span>Beeper API URL</span>
-                <input id="beeperUrlInput" type="text" class="text-input" placeholder="http://127.0.0.1:23373">
-              </label>
-              <label class="field">
-                <span>Telegram Chat ID (optional)</span>
-                <input id="telegramChatIdInput" type="text" class="text-input" placeholder="Private digest chat ID">
-              </label>
-            </div>
+            <label class="field">
+              <span>Beeper API URL</span>
+              <input id="beeperUrlInput" type="text" class="text-input" placeholder="http://127.0.0.1:23373">
+            </label>
+            <label class="field">
+              <span>Telegram Chat ID (optional)</span>
+              <input id="telegramChatIdInput" type="text" class="text-input" placeholder="Private digest chat ID">
+            </label>
             <label class="field">
               <span>Allowed Tailscale users (optional, comma-separated emails)</span>
               <input id="tailscaleUsersInput" type="text" class="text-input" placeholder="you@example.com">
@@ -334,7 +332,7 @@
 
       <label class="field">
         <span>Draft check-in message (review &amp; send manually — never auto-sent)</span>
-        <textarea id="checkinDraftText" rows="3" class="text-input"></textarea>
+        <textarea id="checkinDraftText" rows="5" class="text-input"></textarea>
       </label>
       <div class="modal-actions-left">
         <button type="button" id="openBeeperDraftBtn" class="btn btn-primary btn-sm">Open draft in Beeper</button>

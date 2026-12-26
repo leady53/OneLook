@@ -78,6 +78,16 @@ def run_doctor(db: Database) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "secrets":
+        from app.cli_secrets import main as secrets_main
+
+        return secrets_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "migrate":
+        from scripts.migrate_bundle import main as migrate_main
+
+        return migrate_main(raw_argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="python -m app.cli",
         description="Unified OneLook CLI for Antigravity Remote, macOS, and Windows.",

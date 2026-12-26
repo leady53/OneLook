@@ -466,6 +466,16 @@ def test_cli_antigravity_remote_pipeline_fts5_and_auto_resolution(
     brief_txt = capsys.readouterr().out
     assert "OneLook Briefing Update" in brief_txt
 
+    # Delegated subcommands forward leading `--flags` cleanly without argparse.REMAINDER errors
+    assert cli_main(["secrets", "--list-known"]) == 0
+    sec_out = capsys.readouterr().out
+    assert "onelook-beeper-token" in sec_out
+
+    mig_zip = tmp_path / "cli_mig.zip"
+    assert cli_main(["migrate", "export", "--output", str(mig_zip)]) == 0
+    assert mig_zip.exists()
+    capsys.readouterr()
+
     # Next fetch-delta sees 0 unseen messages because cursors committed
     assert cli_main(["fetch-delta"]) == 0
     second_delta = json.loads(capsys.readouterr().out)
@@ -647,15 +657,16 @@ def test_chatbot_search_project_update_and_calendar_tools(client: TestClient) ->
 
     add_res = client.post(
         "/api/chat",
-        json={"message": "Add Vendor Sync tomorrow 10am to 11am", "history": []},
+        json={"message": "Add Vendor QA Sync tomorrow 10am to 11am", "history": []},
     ).json()
     assert add_res["mutated"] is True
     assert add_res["executed_action"]["action"] == "create_event"
+    assert add_res["executed_action"]["event"]["title"] == "Vendor QA Sync"
     created_id = add_res["executed_action"]["event"]["id"]
 
     edit_res = client.post(
         "/api/chat",
-        json={"message": "Reschedule Vendor Sync to tomorrow 3pm", "history": []},
+        json={"message": "Reschedule Vendor QA Sync to tomorrow 3pm", "history": []},
     ).json()
     assert edit_res["mutated"] is True
     assert edit_res["executed_action"]["action"] == "update_event"
@@ -663,7 +674,7 @@ def test_chatbot_search_project_update_and_calendar_tools(client: TestClient) ->
 
     del_res = client.post(
         "/api/chat",
-        json={"message": "Remove Vendor Sync event", "history": []},
+        json={"message": "Remove Vendor QA Sync event", "history": []},
     ).json()
     assert del_res["mutated"] is True
     assert del_res["executed_action"]["action"] == "delete_event"

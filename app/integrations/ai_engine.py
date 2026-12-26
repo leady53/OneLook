@@ -708,7 +708,12 @@ class AIEngine:
                 cleaned_title,
                 flags=re.I,
             ).strip(" .,-")
-            title = cleaned_title[:80].strip().capitalize() if cleaned_title else "Scheduled meeting"
+            cleaned_trimmed = cleaned_title[:80].strip()
+            title = (
+                (cleaned_trimmed[0].upper() + cleaned_trimmed[1:])
+                if cleaned_trimmed
+                else "Scheduled meeting"
+            )
             return {
                 "reply": f"Added '{title}' to your calendar for {_format_in_tz(start_utc, tz_name)}.",
                 "tool_action": {
