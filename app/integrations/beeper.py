@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from datetime import timedelta
@@ -28,6 +29,45 @@ class IncomingMessage:
     forwarded_from: str = ""
     attachment_label: str = ""
     attachment_local_path: str = ""
+    is_automated: bool = False
+
+
+_BLOCK_TAG_RE = re.compile(r"</?(?:br|p|div|li|ul|ol|blockquote|pre|tr|h[1-6])\b[^>]*>", flags=re.I)
+_ANY_TAG_RE = re.compile(r"<[a-zA-Z/!?][^>]*>")
+_MATRIX_URI_RE = re.compile(r"https?://matrix\.to/#/\S+", flags=re.I)
+_BOT_TITLE_RE = re.compile(r"(?:\bbot\b|\balerts?\b|\bnotifications?\b|\bsupport\s+bot\b)", flags=re.I)
+
+
+def clean_beeper_text(raw: str) -> str:
+    """
+    Convert Beeper/Matrix HTML-formatted message bodies into clean, readable plain text.
+    Strips HTML tags (`<strong>`, `<br>`, `<code>`, `<galaxy_message>`), unescapes entities
+    (`&amp;`, `&lt;`), removes raw `matrix.to` URIs, and collapses excessive whitespace.
+    """
+    if not raw:
+        return ""
+    # Unescape first in case the bridge already escaped tags (e.g. &lt;galaxy_message&gt;),
+    # replace block tags with spaces/newlines, strip tags, and unescape again.
+    txt = html.unescape(str(raw))
+    txt = _BLOCK_TAG_RE.sub(" ", txt)
+    txt = _ANY_TAG_RE.sub("", txt)
+    txt = html.unescape(txt)
+    txt = _MATRIX_URI_RE.sub("", txt)
+    txt = txt.replace("\u00a0", " ")
+    txt = re.sub(r"[ \t\r\n]+", " ", txt).strip()
+    return txt
+
+
+def _looks_automated_chat(chat_title: str, sender_name: str, raw_body: str, is_readonly: bool = False) -> bool:
+    if is_readonly:
+        return True
+    low_title = (chat_title or "").strip().lower()
+    low_sender = (sender_name or "").strip().lower()
+    if _BOT_TITLE_RE.search(low_title) or low_sender.endswith("bot"):
+        return True
+    if "<galaxy_message>" in (raw_body or "").lower():
+        return True
+    return False
 
 
 def _natural_sort_key(value: str) -> tuple[tuple[int, int | str], ...]:
@@ -86,8 +126,9 @@ def _extract_attachment_info(msg: dict[str, Any]) -> tuple[str, str]:
 
 
 def _extract_message_text(msg: dict[str, Any]) -> str:
-    """Extract text body or synthesize a clean label for attachment-only messages."""
-    text = str(msg.get("text") or msg.get("body") or "").strip()
+    """Extract clean plain-text body or synthesize a clean label for attachment-only messages."""
+    raw = str(msg.get("text") or msg.get("body") or "")
+    text = clean_beeper_text(raw)
     if text:
         return text
     label, _ = _extract_attachment_info(msg)
@@ -355,22 +396,21 @@ class BeeperClient:
     def focus_draft(
         self,
         chat_id: str,
-        draft_text: str,
+        draft_text: str = "",
         message_id: Optional[str] = None,
         attachment_path: Optional[str] = None,
     ) -> tuple[bool, str]:
         """
-        Open the target chat inside Beeper Desktop and pre-fill the composer with `draftText`
-        via POST /v1/focus. Strictly draft-only: never auto-sends outbound messages.
+        Open the target chat inside Beeper Desktop and optionally pre-fill the composer with
+        `draftText` via POST /v1/focus. Strictly draft-only: never auto-sends outbound messages.
         """
         if not self.access_token:
             return False, "Missing Beeper access token (onelook-beeper-token)"
-        if not chat_id or not draft_text.strip():
-            return False, "Both chat_id and draft_text are required."
-        body: dict[str, Any] = {
-            "chatID": chat_id,
-            "draftText": draft_text.strip(),
-        }
+        if not chat_id:
+            return False, "chat_id is required."
+        body: dict[str, Any] = {"chatID": chat_id}
+        if draft_text and draft_text.strip():
+            body["draftText"] = draft_text.strip()
         if message_id:
             body["messageID"] = message_id
         if attachment_path:
@@ -383,7 +423,9 @@ class BeeperClient:
                     json=body,
                 )
             if 200 <= resp.status_code < 300:
-                return True, "Opened draft in Beeper composer (not sent — review & send manually)."
+                if body.get("draftText"):
+                    return True, "Opened draft in Beeper composer (not sent — review & send manually)."
+                return True, "Opened chat in Beeper Desktop."
             return False, f"Beeper /v1/focus returned HTTP {resp.status_code}"
         except Exception as exc:
             return False, f"Failed to focus Beeper draft ({exc.__class__.__name__})"
@@ -412,6 +454,7 @@ class BeeperClient:
             for p in projects
             for name in p.get("linked_chats", [])
         }
+        ignored_keys = {x.strip().lower() for x in (settings.ignored_chats or []) if x and x.strip()}
         cutoff_dt = utc_now() - timedelta(days=initial_lookback_days)
 
         new_messages: list[IncomingMessage] = []
@@ -437,12 +480,17 @@ class BeeperClient:
                     continue
                 chat_title = str(chat.get("title") or chat.get("name") or "Chat")
                 is_linked = chat_title.lower() in linked_chat_names
+                if chat_id.lower() in ignored_keys or chat_title.lower() in ignored_keys:
+                    continue
                 is_archived = bool(chat.get("isArchived"))
                 is_low_priority = bool(chat.get("isLowPriority"))
+                is_readonly = bool(chat.get("isReadOnly"))
                 is_muted = bool(chat.get("isMuted") or chat.get("muted"))
                 is_group = str(chat.get("type") or chat.get("chatType") or "").lower() == "group"
 
                 if (is_archived or is_low_priority) and not is_linked:
+                    continue
+                if settings.ignore_readonly_channels and is_readonly and not is_linked:
                     continue
                 if settings.ignore_muted_groups and is_group and is_muted and not is_linked:
                     continue
@@ -543,6 +591,12 @@ class BeeperClient:
                 latest_id = str(latest_msg.get("id") or latest_msg.get("messageID") or "")
                 latest_skey = str(latest_msg.get("sortKey") or "")
                 latest_text = _extract_message_text(latest_msg)
+                if not latest_text:
+                    for fallback_m in reversed(ordered[:-1]):
+                        candidate = _extract_message_text(fallback_m)
+                        if candidate:
+                            latest_text = candidate
+                            break
                 latest_ts = str(latest_msg.get("timestamp") or to_iso(utc_now()))
 
                 non_self_participant = next(
@@ -600,6 +654,12 @@ class BeeperClient:
                         or m.get("isFromMe")
                         or participant.get("isSelf")
                     )
+                    is_automated = _looks_automated_chat(
+                        chat_title,
+                        sender_name,
+                        str(m.get("text") or m.get("body") or ""),
+                        is_readonly=is_readonly,
+                    )
                     new_messages.append(
                         IncomingMessage(
                             message_id=mid,
@@ -615,6 +675,7 @@ class BeeperClient:
                             sort_key=str(m.get("sortKey") or ""),
                             attachment_label=att_label,
                             attachment_local_path=att_local,
+                            is_automated=is_automated,
                         )
                     )
                 if latest_id:

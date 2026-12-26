@@ -222,6 +222,7 @@ class Database:
                     title TEXT NOT NULL,
                     context_snippet TEXT NOT NULL DEFAULT '',
                     source_platform TEXT NOT NULL DEFAULT 'manual',
+                    chat_id TEXT NOT NULL DEFAULT '',
                     chat_title TEXT NOT NULL DEFAULT '',
                     source_message_id TEXT,
                     contact_id INTEGER REFERENCES contacts(id) ON DELETE SET NULL,
@@ -324,6 +325,7 @@ class Database:
 
             # Backward-compatible ALTER TABLE migrations for existing databases
             migrations: list[tuple[str, str, str]] = [
+                ("follow_ups", "chat_id", "TEXT NOT NULL DEFAULT ''"),
                 ("follow_ups", "source_message_id", "TEXT"),
                 ("follow_ups", "commitment_type", "TEXT NOT NULL DEFAULT 'i_owe'"),
                 ("follow_ups", "confidence", "REAL NOT NULL DEFAULT 1.0"),
@@ -454,6 +456,30 @@ class Database:
                 "DELETE FROM sync_locks WHERE lock_name = ? AND owner_pid = ?",
                 (lock_name, pid),
             )
+
+    def delete_chat_and_items(self, chat_id: str = "", chat_title: str = "") -> dict[str, int]:
+        """Remove a muted/ignored chat from priority_chats and dismiss its open follow-ups."""
+        cid = (chat_id or "").strip()
+        ctitle = (chat_title or "").strip()
+        chats_removed = 0
+        followups_removed = 0
+        with self.connect() as conn:
+            if cid:
+                chats_removed += conn.execute(
+                    "DELETE FROM priority_chats WHERE chat_id = ?", (cid,)
+                ).rowcount
+                followups_removed += conn.execute(
+                    "DELETE FROM follow_ups WHERE status = 'open' AND chat_id = ?", (cid,)
+                ).rowcount
+            if ctitle:
+                chats_removed += conn.execute(
+                    "DELETE FROM priority_chats WHERE LOWER(chat_title) = LOWER(?)", (ctitle,)
+                ).rowcount
+                followups_removed += conn.execute(
+                    "DELETE FROM follow_ups WHERE status = 'open' AND LOWER(chat_title) = LOWER(?)",
+                    (ctitle,),
+                ).rowcount
+        return {"chats_removed": chats_removed, "followups_removed": followups_removed}
 
     def clear_all_data(self) -> None:
         """Remove all seeded demo or runtime records cleanly so the user can start fresh in Live Mode."""
@@ -1232,7 +1258,12 @@ class Database:
                 SELECT f.*,
                        c.name AS contact_name,
                        c.priority_tier AS contact_tier,
-                       p.name AS project_name
+                       p.name AS project_name,
+                       COALESCE(NULLIF(f.chat_id, ''), (
+                           SELECT pc.chat_id FROM priority_chats pc
+                           WHERE LOWER(pc.chat_title) = LOWER(f.chat_title)
+                           LIMIT 1
+                       ), '') AS resolved_chat_id
                 FROM follow_ups f
                 LEFT JOIN contacts c ON f.contact_id = c.id
                 LEFT JOIN projects p ON f.project_id = p.id
@@ -1243,6 +1274,7 @@ class Database:
         items: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
+            item["chat_id"] = item.pop("resolved_chat_id", "") or item.get("chat_id") or ""
             item["commitment_type"] = _normalize_commitment_type(
                 item.get("commitment_type"), item.get("source_platform", "manual")
             )
@@ -1285,6 +1317,7 @@ class Database:
         source_message_id: Optional[str] = None,
         commitment_type: str = "i_owe",
         confidence: float = 1.0,
+        chat_id: str = "",
     ) -> tuple[dict[str, Any], bool]:
         created_iso = to_iso(parse_iso(created_at) or utc_now())
         clean_mid = (source_message_id or "").strip() or None
@@ -1325,16 +1358,17 @@ class Database:
         cur = conn.execute(
             """
             INSERT INTO follow_ups (
-                title, context_snippet, source_platform, chat_title, source_message_id,
+                title, context_snippet, source_platform, chat_id, chat_title, source_message_id,
                 contact_id, project_id, urgency, commitment_type, confidence, priority_score,
                 priority_reason, due_hint, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
             """,
             (
                 title.strip(),
                 context_snippet.strip(),
                 source_platform,
+                chat_id.strip(),
                 chat_title.strip(),
                 clean_mid,
                 contact_id,
@@ -1662,6 +1696,7 @@ class Database:
                     title=title,
                     context_snippet=str(item.get("context_snippet") or ""),
                     source_platform=str(item.get("source_platform") or "whatsapp"),
+                    chat_id=str(item.get("chat_id") or ""),
                     chat_title=str(item.get("chat_title") or ""),
                     contact_id=item.get("contact_id"),
                     project_id=item.get("project_id"),

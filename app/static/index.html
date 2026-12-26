@@ -59,6 +59,18 @@
         </div>
       </div>
       <div id="staleAlertsContainer" class="stale-alerts"></div>
+      <form id="globalSearchForm" class="search-bar" role="search">
+        <input
+          id="globalSearchInput"
+          type="search"
+          class="text-input"
+          placeholder="Search WhatsApp, Telegram & project history (FTS5 + live Beeper)..."
+          aria-label="Search messages and notes"
+        >
+        <button type="submit" class="btn btn-secondary btn-sm">Search</button>
+        <button type="button" id="globalSearchClearBtn" class="btn btn-ghost" hidden>Clear</button>
+      </form>
+      <div id="globalSearchResults" class="search-results" hidden></div>
     </section>
 
     <!-- Mobile Tab Switcher (visible on phones / iPhone PWA) -->
@@ -97,17 +109,22 @@
             <button type="submit" class="btn btn-secondary">Add</button>
           </form>
 
+          <div id="followupFilterBar" class="filter-bar" role="group" aria-label="Filter follow-ups"></div>
+
           <ul id="followupsList" class="item-list"></ul>
+          <div id="followupsMoreWrap" class="list-more-wrap" hidden></div>
         </section>
 
         <section class="sheet" aria-labelledby="chatsHeading">
           <div class="sheet-head">
             <div>
               <h2 id="chatsHeading" class="sheet-title">Priority chats</h2>
-              <p class="sheet-note">WhatsApp and Telegram threads ordered by contact priority</p>
+              <p class="sheet-note">Active WhatsApp and Telegram threads ordered by contact priority</p>
             </div>
+            <div id="chatFilterBar" class="filter-bar" role="group" aria-label="Filter priority chats"></div>
           </div>
           <ul id="priorityChatsList" class="chat-list"></ul>
+          <div id="chatsMoreWrap" class="list-more-wrap" hidden></div>
         </section>
 
         <section class="sheet" aria-labelledby="projectsHeading">
@@ -251,6 +268,9 @@
 
           <h3 class="sub-heading" style="margin-top: 1rem;">Tracked projects</h3>
           <ul id="manageProjectsList" class="compact-list"></ul>
+
+          <h3 class="sub-heading" style="margin-top: 1rem;">Hidden / muted chats</h3>
+          <ul id="manageMutedList" class="compact-list"></ul>
         </section>
 
         <section>
@@ -279,6 +299,10 @@
             <label class="toggle-row">
               <input id="ignoreMutedToggle" type="checkbox">
               <span>Ignore muted non-project group chats</span>
+            </label>
+            <label class="toggle-row">
+              <input id="ignoreReadonlyToggle" type="checkbox">
+              <span>Ignore read-only broadcast channels (news/promos)</span>
             </label>
             <label class="toggle-row">
               <input id="downloadMediaToggle" type="checkbox">

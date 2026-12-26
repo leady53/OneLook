@@ -31,6 +31,7 @@ from app.models import (
     FocusDraftRequest,
     FollowUpCreate,
     FollowUpPatch,
+    MuteChatRequest,
     ProjectCreate,
     ProjectUpdate,
     ProjectUpdateLog,
@@ -314,9 +315,16 @@ def create_app(
         limit: int = Query(default=10, ge=1, le=30),
     ) -> dict[str, Any]:
         settings = load_settings()
+        chat_title_by_id = {c["chat_id"]: c["chat_title"] for c in db.list_priority_chats()}
         hits: list[dict[str, Any]] = []
         if not settings.demo_mode:
-            hits.extend(build_beeper_client(settings).search_messages(q, limit=limit))
+            for h in build_beeper_client(settings).search_messages(q, limit=limit):
+                raw_ct = str(h.get("chat_title") or "")
+                if raw_ct in chat_title_by_id:
+                    h["chat_title"] = chat_title_by_id[raw_ct]
+                elif raw_ct.endswith(":beeper.local"):
+                    h["chat_title"] = str(h.get("sender_name") or "Chat")
+                hits.append(h)
         local_hits = db.search_local_messages(q, limit=limit)
         seen = {(h.get("chat_title"), str(h.get("text", ""))[:80]) for h in hits}
         for lh in local_hits:
@@ -460,6 +468,63 @@ def create_app(
             "suggested_chat_id": best_chat["chat_id"] if best_chat else None,
             "suggested_chat_title": best_chat["chat_title"] if best_chat else None,
         }
+
+    @app.post("/api/chats/mute")
+    def mute_chat(body: MuteChatRequest) -> dict[str, Any]:
+        """Hide/mute a noisy channel, bot, or group permanently in OneLook."""
+        key = (body.chat_title or body.chat_id or "").strip()
+        if not key:
+            raise HTTPException(status_code=400, detail="Provide chat_id or chat_title to mute.")
+        current = load_settings()
+        existing = list(current.ignored_chats or [])
+        lower_set = {x.strip().lower() for x in existing}
+        for candidate in (body.chat_title.strip(), body.chat_id.strip()):
+            if candidate and candidate.lower() not in lower_set:
+                existing.append(candidate)
+                lower_set.add(candidate.lower())
+        updated = current.model_copy(update={"ignored_chats": existing})
+        save_settings(updated)
+        removed = db.delete_chat_and_items(chat_id=body.chat_id, chat_title=body.chat_title)
+        return {
+            "ok": True,
+            "muted": key,
+            "removed": removed,
+            "dashboard": _build_dashboard_payload(db, cal, scheduler_ctrl),
+        }
+
+    @app.post("/api/chats/unmute")
+    def unmute_chat(body: MuteChatRequest) -> dict[str, Any]:
+        """Restore a previously hidden/muted chat in OneLook."""
+        targets = {x.strip().lower() for x in (body.chat_id, body.chat_title) if x and x.strip()}
+        current = load_settings()
+        kept = [x for x in (current.ignored_chats or []) if x.strip().lower() not in targets]
+        updated = current.model_copy(update={"ignored_chats": kept})
+        save_settings(updated)
+        return {
+            "ok": True,
+            "dashboard": _build_dashboard_payload(db, cal, scheduler_ctrl),
+        }
+
+    @app.post("/api/beeper/focus-draft")
+    def focus_beeper_chat(body: FocusDraftRequest) -> dict[str, Any]:
+        """Open a chat (and optionally pre-fill draftText) inside Beeper Desktop (strictly draft-only)."""
+        settings = load_settings()
+        chat_id = (body.chat_id or "").strip()
+        if not chat_id:
+            raise HTTPException(status_code=400, detail="chat_id is required.")
+        if settings.demo_mode:
+            return {
+                "ok": False,
+                "mode": "demo",
+                "detail": "Demo mode active — switch to Live Beeper to open chats in Beeper Desktop.",
+            }
+        ok, detail = build_beeper_client(settings).focus_draft(
+            chat_id=chat_id,
+            draft_text=body.draft_text,
+            message_id=body.message_id,
+            attachment_path=body.attachment_path,
+        )
+        return {"ok": ok, "chat_id": chat_id, "detail": detail}
 
     @app.post("/api/projects/{project_id}/focus-draft")
     def focus_project_draft(project_id: int, body: FocusDraftRequest) -> dict[str, Any]:

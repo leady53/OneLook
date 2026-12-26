@@ -4,6 +4,10 @@ const state = {
   dashboard: null,
   selectedProjectId: null,
   showCompleted: false,
+  followupFilter: "all", // all | i_owe | waiting_on | note | whatsapp | telegram
+  showAllFollowups: false,
+  chatFilter: "needs_reply", // needs_reply | all
+  showAllChats: false,
   pendingDeleteEventId: null,
   chatHistory: [
     {
@@ -31,6 +35,17 @@ function el(tag, className, text) {
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
+}
+
+function cleanDisplayText(raw) {
+  if (!raw) return "";
+  let s = String(raw);
+  if (s.includes("<") || s.includes("&")) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(s.replace(/<br\s*\/?>/gi, " "), "text/html");
+    s = doc.body.textContent || s;
+  }
+  return s.replace(/https?:\/\/matrix\.to\/#\/\S+/gi, "").replace(/\s+/g, " ").trim();
 }
 
 function showToast(message) {
@@ -81,6 +96,20 @@ function formatDateTime(isoStr, isAllDay = false) {
   }).format(dt);
 }
 
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return "";
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return "";
+  const diffMin = Math.round((Date.now() - dt.getTime()) / 60000);
+  if (diffMin < 1) return "just now";
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.round(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(dt);
+}
+
 function toLocalDatetimeValue(isoStr) {
   const dt = isoStr ? new Date(isoStr) : new Date();
   if (Number.isNaN(dt.getTime())) return "";
@@ -99,6 +128,55 @@ function makeTierBadge(tier, contactName) {
     return el("span", "badge", contactName);
   }
   return null;
+}
+
+async function openChatInBeeper(chatId) {
+  if (!chatId) {
+    showToast("No Beeper chat ID linked to this item.");
+    return;
+  }
+  try {
+    const res = await apiFetch("/api/beeper/focus-draft", {
+      method: "POST",
+      body: JSON.stringify({ chat_id: chatId, draft_text: "" })
+    });
+    showToast(res.detail || (res.ok ? "Opened chat in Beeper" : "Could not open chat in Beeper"));
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function muteChatPermanently(chatId, chatTitle) {
+  const label = chatTitle || chatId || "this chat";
+  try {
+    const res = await apiFetch("/api/chats/mute", {
+      method: "POST",
+      body: JSON.stringify({ chat_id: chatId || "", chat_title: chatTitle || "" })
+    });
+    renderAll(res.dashboard);
+    showToast(`Hidden "${label}" (restore anytime in People & projects)`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function promoteChatToVip(chat) {
+  const plat = chat.platform === "whatsapp" ? "whatsapp" : "telegram";
+  try {
+    const res = await apiFetch("/api/contacts", {
+      method: "POST",
+      body: JSON.stringify({
+        name: chat.chat_title,
+        platform: plat,
+        priority_tier: 1,
+        role_note: "Promoted from Priority chats"
+      })
+    });
+    renderAll(res.dashboard);
+    showToast(`Promoted ${chat.chat_title} to P1 VIP and re-ranked queue`);
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 function renderRadar(data) {
@@ -121,16 +199,18 @@ function renderRadar(data) {
 
   const banner = document.querySelector(".radar-banner");
   const summaryEl = document.getElementById("radarSummary");
+  const topTitle = openFollowups[0]
+    ? cleanDisplayText(openFollowups[0].title).replace(/\.+$/, "")
+    : "";
   if (stale.length > 0) {
     banner.classList.add("has-stale");
     summaryEl.textContent =
-      `${stale.length} tracked project(s) passed their update silence threshold. Top action: ${openFollowups[0] ? openFollowups[0].title : "Review updates below"}.`;
+      `${stale.length} tracked project(s) passed their silence threshold. Top action: ${topTitle || "Review updates below"}.`;
   } else {
     banner.classList.remove("has-stale");
-    summaryEl.textContent =
-      openFollowups[0]
-        ? `All projects active. Top priority: ${openFollowups[0].title}.`
-        : "All projects active and follow-up queue is clear.";
+    summaryEl.textContent = topTitle
+      ? `All projects active. Top priority: ${topTitle}.`
+      : "All projects active and follow-up queue is clear.";
   }
 
   const alertsContainer = document.getElementById("staleAlertsContainer");
@@ -142,7 +222,7 @@ function renderRadar(data) {
       el("div", "stale-headline", `${proj.name} — ${proj.days_silent} days with no update`)
     );
     copy.appendChild(
-      el("div", "stale-detail", `Last note: ${proj.latest_summary}`)
+      el("div", "stale-detail", `Last note: ${cleanDisplayText(proj.latest_summary)}`)
     );
 
     const actions = el("div", "stale-actions");
@@ -169,18 +249,68 @@ function renderRadar(data) {
 }
 
 function renderFollowups(data) {
-  const list = document.getElementById("followupsList");
-  list.replaceChildren();
+  const filterBar = document.getElementById("followupFilterBar");
+  filterBar.replaceChildren();
 
-  const items = (data.follow_ups || []).filter(
+  const baseItems = (data.follow_ups || []).filter(
     (f) => state.showCompleted || f.status === "open"
   );
-  if (items.length === 0) {
-    list.appendChild(el("li", "sheet-note", "No open follow-ups right now."));
+  const counts = {
+    all: baseItems.length,
+    i_owe: baseItems.filter((f) => f.commitment_type === "i_owe").length,
+    waiting_on: baseItems.filter((f) => f.commitment_type === "waiting_on").length,
+    note: baseItems.filter((f) => f.commitment_type === "note").length,
+    whatsapp: baseItems.filter((f) => f.source_platform === "whatsapp").length,
+    telegram: baseItems.filter((f) => f.source_platform === "telegram" || f.source_platform === "telegram_saved").length
+  };
+  const filterDefs = [
+    { key: "all", label: `All (${counts.all})` },
+    { key: "i_owe", label: `I Owe (${counts.i_owe})` },
+    { key: "waiting_on", label: `Waiting On (${counts.waiting_on})` },
+    { key: "note", label: `Saved (${counts.note})` },
+    { key: "whatsapp", label: `WhatsApp (${counts.whatsapp})` },
+    { key: "telegram", label: `Telegram (${counts.telegram})` }
+  ];
+  for (const def of filterDefs) {
+    if (def.key !== "all" && counts[def.key] === 0 && state.followupFilter !== def.key) continue;
+    const pill = el(
+      "button",
+      `filter-pill${state.followupFilter === def.key ? " is-selected" : ""}`,
+      def.label
+    );
+    pill.type = "button";
+    pill.addEventListener("click", () => {
+      state.followupFilter = def.key;
+      state.showAllFollowups = false;
+      renderFollowups(state.dashboard);
+    });
+    filterBar.appendChild(pill);
+  }
+
+  const filtered = baseItems.filter((f) => {
+    if (state.followupFilter === "all") return true;
+    if (state.followupFilter === "whatsapp") return f.source_platform === "whatsapp";
+    if (state.followupFilter === "telegram") {
+      return f.source_platform === "telegram" || f.source_platform === "telegram_saved";
+    }
+    return f.commitment_type === state.followupFilter;
+  });
+
+  const list = document.getElementById("followupsList");
+  const moreWrap = document.getElementById("followupsMoreWrap");
+  list.replaceChildren();
+  moreWrap.replaceChildren();
+  moreWrap.hidden = true;
+
+  if (filtered.length === 0) {
+    list.appendChild(el("li", "sheet-note", "No matching follow-ups right now."));
     return;
   }
 
-  items.forEach((item, idx) => {
+  const CAP = 8;
+  const visible = state.showAllFollowups ? filtered : filtered.slice(0, CAP);
+
+  visible.forEach((item, idx) => {
     const li = el("li", `followup-row${item.status === "done" ? " is-done" : ""}`);
 
     const label = el("label", "todo-check-label");
@@ -188,7 +318,7 @@ function renderFollowups(data) {
     cb.type = "checkbox";
     cb.className = "todo-checkbox";
     cb.checked = item.status === "done";
-    cb.setAttribute("aria-label", `Mark "${item.title}" complete`);
+    cb.setAttribute("aria-label", `Mark "${cleanDisplayText(item.title)}" complete`);
     cb.addEventListener("change", async () => {
       await apiFetch(`/api/follow-ups/${item.id}`, {
         method: "PATCH",
@@ -199,12 +329,61 @@ function renderFollowups(data) {
     label.append(cb, el("span", "", ""));
 
     const content = el("div", "followup-content");
-    content.appendChild(el("div", "followup-title", `${idx + 1}. ${item.title}`));
-    if (item.context_snippet) {
-      content.appendChild(el("p", "followup-snippet", item.context_snippet));
+
+    // Eyebrow: Chat/Sender + Timestamp + Quick Actions
+    const eyebrow = el("div", "followup-eyebrow");
+    const srcWrap = el("span", "followup-source");
+    const who = item.chat_title || item.contact_name || PLATFORM_LABELS[item.source_platform] || "Manual";
+    srcWrap.appendChild(el("span", "", who));
+    const relTime = formatRelativeTime(item.created_at);
+    if (relTime) {
+      srcWrap.appendChild(el("span", "row-time", `· ${relTime}`));
+    }
+
+    const actions = el("div", "row-actions");
+    if (item.chat_id) {
+      const openBtn = el("button", "btn-xs", "Open");
+      openBtn.type = "button";
+      openBtn.title = "Open chat in Beeper Desktop";
+      openBtn.addEventListener("click", () => openChatInBeeper(item.chat_id));
+      actions.appendChild(openBtn);
+    }
+    if (item.chat_title && item.source_platform !== "manual" && item.source_platform !== "telegram_saved") {
+      const muteBtn = el("button", "btn-xs", "Hide chat");
+      muteBtn.type = "button";
+      muteBtn.title = "Hide this chat/bot permanently";
+      muteBtn.addEventListener("click", () => muteChatPermanently(item.chat_id, item.chat_title));
+      actions.appendChild(muteBtn);
+    }
+    const delBtn = el("button", "btn-xs btn-xs-danger", "✕");
+    delBtn.type = "button";
+    delBtn.title = "Dismiss follow-up";
+    delBtn.setAttribute("aria-label", "Dismiss follow-up");
+    delBtn.addEventListener("click", async () => {
+      await apiFetch(`/api/follow-ups/${item.id}`, { method: "DELETE" });
+      showToast("Dismissed follow-up");
+      await loadDashboard();
+    });
+    actions.appendChild(delBtn);
+
+    eyebrow.append(srcWrap, actions);
+    content.appendChild(eyebrow);
+
+    const cleanTitle = cleanDisplayText(item.title);
+    const cleanSnippet = cleanDisplayText(item.context_snippet);
+    content.appendChild(el("div", "followup-title", `${idx + 1}. ${cleanTitle}`));
+
+    // Suppress duplicate snippet when identical to title
+    const normT = cleanTitle.replace(/\.{3}$/, "").toLowerCase();
+    const normS = cleanSnippet.toLowerCase();
+    if (cleanSnippet && normS !== normT && !(normS.startsWith(normT) && cleanSnippet.length <= cleanTitle.length + 12)) {
+      const snip = el("p", "followup-snippet", cleanSnippet);
+      snip.title = "Click to expand/collapse";
+      snip.addEventListener("click", () => snip.classList.toggle("is-expanded"));
+      content.appendChild(snip);
     }
     if (item.resolution_note) {
-      content.appendChild(el("p", "followup-snippet", `Note: ${item.resolution_note}`));
+      content.appendChild(el("p", "followup-snippet", `Note: ${cleanDisplayText(item.resolution_note)}`));
     }
 
     const meta = el("div", "meta-row");
@@ -230,18 +409,63 @@ function renderFollowups(data) {
     li.append(label, content);
     list.appendChild(li);
   });
+
+  if (filtered.length > CAP) {
+    const toggleBtn = el(
+      "button",
+      "btn btn-secondary btn-sm",
+      state.showAllFollowups ? "Show top 8" : `Show all ${filtered.length} follow-ups`
+    );
+    toggleBtn.type = "button";
+    toggleBtn.addEventListener("click", () => {
+      state.showAllFollowups = !state.showAllFollowups;
+      renderFollowups(state.dashboard);
+    });
+    moreWrap.appendChild(toggleBtn);
+    moreWrap.hidden = false;
+  }
 }
 
 function renderPriorityChats(data) {
+  const allChats = data.priority_chats || [];
+  const replyChats = allChats.filter((c) => c.needs_reply);
+
+  const filterBar = document.getElementById("chatFilterBar");
+  filterBar.replaceChildren();
+  [
+    { key: "needs_reply", label: `Reply needed (${replyChats.length})` },
+    { key: "all", label: `All (${allChats.length})` }
+  ].forEach((def) => {
+    const pill = el(
+      "button",
+      `filter-pill${state.chatFilter === def.key ? " is-selected" : ""}`,
+      def.label
+    );
+    pill.type = "button";
+    pill.addEventListener("click", () => {
+      state.chatFilter = def.key;
+      state.showAllChats = false;
+      renderPriorityChats(state.dashboard);
+    });
+    filterBar.appendChild(pill);
+  });
+
+  const activeList = state.chatFilter === "needs_reply" && replyChats.length > 0 ? replyChats : allChats;
   const list = document.getElementById("priorityChatsList");
+  const moreWrap = document.getElementById("chatsMoreWrap");
   list.replaceChildren();
-  const chats = data.priority_chats || [];
-  if (chats.length === 0) {
+  moreWrap.replaceChildren();
+  moreWrap.hidden = true;
+
+  if (activeList.length === 0) {
     list.appendChild(el("li", "sheet-note", "No active chats captured yet."));
     return;
   }
 
-  for (const chat of chats) {
+  const CAP = 8;
+  const visible = state.showAllChats ? activeList : activeList.slice(0, CAP);
+
+  for (const chat of visible) {
     const li = el("li", "chat-row");
     const top = el("div", "chat-row-top");
     const left = el("div", "meta-row");
@@ -254,25 +478,90 @@ function renderPriorityChats(data) {
     left.appendChild(
       el("span", `badge${chat.platform === "telegram_saved" ? " badge-saved" : ""}`, platLabel)
     );
+    const rel = formatRelativeTime(chat.last_message_at);
+    if (rel) left.appendChild(el("span", "row-time", rel));
 
-    const right = el("div", "meta-row");
+    const right = el("div", "row-actions");
     if (chat.needs_reply) {
-      right.appendChild(el("span", "badge badge-p1", "Reply needed"));
+      right.appendChild(el("span", "badge badge-p1", "Reply"));
     }
     if (chat.unread_count > 0) {
-      right.appendChild(el("span", "badge tabular-num", `${chat.unread_count} unread`));
+      right.appendChild(el("span", "badge tabular-num", `${chat.unread_count}`));
+    }
+    if (!chat.contact_id && chat.platform !== "telegram_saved") {
+      const vipBtn = el("button", "btn-xs", "+ VIP");
+      vipBtn.type = "button";
+      vipBtn.title = "Add as P1 VIP contact";
+      vipBtn.addEventListener("click", () => promoteChatToVip(chat));
+      right.appendChild(vipBtn);
+    }
+    const openBtn = el("button", "btn-xs", "Open");
+    openBtn.type = "button";
+    openBtn.title = "Open in Beeper Desktop";
+    openBtn.addEventListener("click", () => openChatInBeeper(chat.chat_id));
+    right.appendChild(openBtn);
+
+    if (chat.platform !== "telegram_saved") {
+      const hideBtn = el("button", "btn-xs btn-xs-danger", "Hide");
+      hideBtn.type = "button";
+      hideBtn.title = "Hide/mute this chat permanently";
+      hideBtn.addEventListener("click", () => muteChatPermanently(chat.chat_id, chat.chat_title));
+      right.appendChild(hideBtn);
     }
 
     top.append(left, right);
     li.appendChild(top);
-    li.appendChild(el("p", "chat-preview", chat.last_message_preview));
+    const previewTxt = cleanDisplayText(chat.last_message_preview) || "(No text preview)";
+    const previewEl = el("p", "chat-preview", previewTxt);
+    previewEl.title = "Click to expand/collapse";
+    previewEl.addEventListener("click", () => previewEl.classList.toggle("is-expanded"));
+    li.appendChild(previewEl);
     list.appendChild(li);
+  }
+
+  if (activeList.length > CAP) {
+    const toggleBtn = el(
+      "button",
+      "btn btn-secondary btn-sm",
+      state.showAllChats ? "Show top 8" : `Show all ${activeList.length} chats`
+    );
+    toggleBtn.type = "button";
+    toggleBtn.addEventListener("click", () => {
+      state.showAllChats = !state.showAllChats;
+      renderPriorityChats(state.dashboard);
+    });
+    moreWrap.appendChild(toggleBtn);
+    moreWrap.hidden = false;
   }
 }
 
 function renderProjectsAndTimeline(data) {
   const filterBar = document.getElementById("projectFilterBar");
   filterBar.replaceChildren();
+  const projects = data.projects || [];
+
+  if (projects.length === 0) {
+    const cards = document.getElementById("projectsCards");
+    cards.replaceChildren();
+    const callout = el("div", "empty-callout");
+    callout.appendChild(
+      el("span", "sheet-note", "No tracked projects yet. Add a project with keywords or linked chats to track silence alerts & chronological timelines.")
+    );
+    const addBtn = el("button", "btn btn-secondary btn-sm", "+ Track project");
+    addBtn.type = "button";
+    addBtn.addEventListener("click", () => {
+      renderManageLists(state.dashboard);
+      document.getElementById("manageDialog").showModal();
+      document.getElementById("projectNameInput").focus();
+    });
+    callout.appendChild(addBtn);
+    cards.appendChild(callout);
+
+    const timeline = document.getElementById("timelineList");
+    timeline.replaceChildren();
+    timeline.appendChild(el("li", "sheet-note", "Project timeline entries will appear here automatically once projects are tracked."));
+    return;
+  }
 
   const allPill = el(
     "button",
@@ -286,7 +575,7 @@ function renderProjectsAndTimeline(data) {
   });
   filterBar.appendChild(allPill);
 
-  for (const proj of data.projects || []) {
+  for (const proj of projects) {
     const pill = el(
       "button",
       `filter-pill${state.selectedProjectId === proj.id ? " is-selected" : ""}`,
@@ -302,7 +591,7 @@ function renderProjectsAndTimeline(data) {
 
   const cards = document.getElementById("projectsCards");
   cards.replaceChildren();
-  const visibleProjects = (data.projects || []).filter(
+  const visibleProjects = projects.filter(
     (p) => state.selectedProjectId === null || p.id === state.selectedProjectId
   );
   for (const proj of visibleProjects) {
@@ -314,7 +603,7 @@ function renderProjectsAndTimeline(data) {
       el("span", `badge tabular-num${proj.is_stale ? " badge-p1" : ""}`, ageLabel)
     );
 
-    const summary = el("p", "project-summary", proj.latest_summary);
+    const summary = el("p", "project-summary", cleanDisplayText(proj.latest_summary));
     const actions = el("div", "meta-row");
     if (proj.owner_name) actions.appendChild(el("span", "badge", `Lead: ${proj.owner_name}`));
 
@@ -343,7 +632,7 @@ function renderProjectsAndTimeline(data) {
     node.appendChild(
       el("span", "timeline-time", `${formatDateTime(ev.occurred_at)} | ${ev.project_name} | ${plat}`)
     );
-    node.appendChild(el("span", "timeline-text", `${ev.actor_name}: ${ev.summary}`));
+    node.appendChild(el("span", "timeline-text", `${ev.actor_name}: ${cleanDisplayText(ev.summary)}`));
     timeline.appendChild(node);
   }
 }
@@ -357,7 +646,11 @@ function renderCalendar(data) {
   list.replaceChildren();
   const events = data.calendar_events || [];
   if (events.length === 0) {
-    list.appendChild(el("li", "sheet-note", "No upcoming events scheduled."));
+    const callout = el("li", "empty-callout");
+    callout.appendChild(
+      el("span", "sheet-note", "No upcoming events scheduled. Add one here or link Google Calendar OAuth.")
+    );
+    list.appendChild(callout);
     return;
   }
 
@@ -442,7 +735,11 @@ function renderChat() {
 function renderManageLists(data) {
   const contactsList = document.getElementById("manageContactsList");
   contactsList.replaceChildren();
-  for (const c of data.contacts || []) {
+  const contacts = data.contacts || [];
+  if (contacts.length === 0) {
+    contactsList.appendChild(el("li", "sheet-note", "No VIP contacts added yet (or click + VIP on any chat)."));
+  }
+  for (const c of contacts) {
     const li = el("li", "compact-row");
     const label = el("span", "", `${c.name} (${c.platform})`);
 
@@ -485,7 +782,11 @@ function renderManageLists(data) {
   const projectsList = document.getElementById("manageProjectsList");
   if (projectsList) {
     projectsList.replaceChildren();
-    for (const p of data.projects || []) {
+    const projects = data.projects || [];
+    if (projects.length === 0) {
+      projectsList.appendChild(el("li", "sheet-note", "No tracked projects yet."));
+    }
+    for (const p of projects) {
       const li = el("li", "compact-row");
       const label = el("span", "", `${p.name} (${p.stale_days_threshold}d)`);
       const rowActions = el("div", "compact-actions");
@@ -523,21 +824,48 @@ function renderManageLists(data) {
     }
   }
 
+  const settings = data.settings || {};
+  const mutedList = document.getElementById("manageMutedList");
+  if (mutedList) {
+    mutedList.replaceChildren();
+    const muted = (settings.ignored_chats || []).filter((x) => !x.startsWith("!"));
+    if (muted.length === 0) {
+      mutedList.appendChild(el("li", "sheet-note", "No hidden chats. Click Hide on any noisy channel or bot."));
+    }
+    for (const name of muted) {
+      const li = el("li", "compact-row");
+      li.appendChild(el("span", "", name));
+      const restore = el("button", "btn btn-secondary btn-sm", "Restore");
+      restore.type = "button";
+      restore.addEventListener("click", async () => {
+        const res = await apiFetch("/api/chats/unmute", {
+          method: "POST",
+          body: JSON.stringify({ chat_title: name })
+        });
+        renderAll(res.dashboard);
+        renderManageLists(res.dashboard);
+        showToast(`Restored "${name}"`);
+      });
+      li.appendChild(restore);
+      mutedList.appendChild(li);
+    }
+  }
+
   const ownerSel = document.getElementById("projectOwnerInput");
   ownerSel.replaceChildren();
   const noneOpt = el("option", "", "Unassigned");
   noneOpt.value = "";
   ownerSel.appendChild(noneOpt);
-  for (const c of data.contacts || []) {
+  for (const c of contacts) {
     const opt = el("option", "", `${c.name} (P${c.priority_tier})`);
     opt.value = String(c.id);
     ownerSel.appendChild(opt);
   }
 
-  const settings = data.settings || {};
   document.getElementById("demoModeToggle").checked = Boolean(settings.demo_mode);
   document.getElementById("scheduledSyncToggle").checked = Boolean(settings.scheduled_sync_enabled);
   document.getElementById("ignoreMutedToggle").checked = Boolean(settings.ignore_muted_groups);
+  document.getElementById("ignoreReadonlyToggle").checked = settings.ignore_readonly_channels !== false;
   document.getElementById("downloadMediaToggle").checked = Boolean(settings.download_beeper_media);
   document.getElementById("telegramMtprotoToggle").checked = Boolean(settings.telegram_mtproto_enabled);
   document.getElementById("scheduledTimesInput").value = (settings.scheduled_sync_times || []).join(", ");
@@ -590,7 +918,7 @@ async function openCheckinModal(proj, focusUpdate = false) {
   const dlg = document.getElementById("checkinDialog");
   document.getElementById("checkinDialogTitle").textContent = `${proj.name} check-in`;
   document.getElementById("checkinProjectMeta").textContent =
-    `Silence: ${proj.days_silent}d (threshold ${proj.stale_days_threshold}d) | Last note: ${proj.latest_summary}`;
+    `Silence: ${proj.days_silent}d (threshold ${proj.stale_days_threshold}d) | Last note: ${cleanDisplayText(proj.latest_summary)}`;
   document.getElementById("manualUpdateProjectId").value = String(proj.id);
   document.getElementById("checkinSuggestedChatId").value = "";
   document.getElementById("manualUpdateSummary").value = "";
@@ -638,19 +966,23 @@ async function sendChatPrompt(text) {
   }
 }
 
-function wireLightDismissFallback() {
-  if ("closedBy" in HTMLDialogElement.prototype) return;
-  for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
-    dlg.addEventListener("click", (event) => {
-      if (event.target !== dlg) return;
-      const rect = dlg.getBoundingClientRect();
-      const isInside =
-        rect.top <= event.clientY &&
-        event.clientY <= rect.top + rect.height &&
-        rect.left <= event.clientX &&
-        event.clientX <= rect.left + rect.width;
-      if (!isInside) dlg.close();
+function wireDialogDismiss() {
+  for (const dlg of document.querySelectorAll("dialog")) {
+    dlg.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") dlg.close();
     });
+    if (!("closedBy" in HTMLDialogElement.prototype) && dlg.getAttribute("closedby") === "any") {
+      dlg.addEventListener("click", (event) => {
+        if (event.target !== dlg) return;
+        const rect = dlg.getBoundingClientRect();
+        const isInside =
+          rect.top <= event.clientY &&
+          event.clientY <= rect.top + rect.height &&
+          rect.left <= event.clientX &&
+          event.clientX <= rect.left + rect.width;
+        if (!isInside) dlg.close();
+      });
+    }
   }
 }
 
@@ -676,7 +1008,7 @@ function copyTextSafely(text, fallbackInput) {
 
 function initEvents() {
   document.body.dataset.activeTab = "briefing";
-  wireLightDismissFallback();
+  wireDialogDismiss();
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
@@ -688,6 +1020,45 @@ function initEvents() {
       tab.classList.add("is-active");
       document.body.dataset.activeTab = tab.dataset.tab;
     });
+  });
+
+  // Global FTS5 + Beeper Search
+  const searchForm = document.getElementById("globalSearchForm");
+  const searchInput = document.getElementById("globalSearchInput");
+  const searchClear = document.getElementById("globalSearchClearBtn");
+  const searchBox = document.getElementById("globalSearchResults");
+  searchForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = searchInput.value.trim();
+    if (!q) return;
+    try {
+      const res = await apiFetch(`/api/search?q=${encodeURIComponent(q)}&limit=6`);
+      searchBox.replaceChildren();
+      const hits = res.hits || [];
+      if (hits.length === 0) {
+        searchBox.appendChild(el("div", "sheet-note", `No matches found for "${q}".`));
+      } else {
+        for (const h of hits) {
+          const row = el("div", "search-hit");
+          const rel = formatRelativeTime(h.timestamp);
+          row.appendChild(
+            el("strong", "", `[${h.chat_title || "Chat"}] ${h.sender_name || ""}${rel ? ` · ${rel}` : ""}: `)
+          );
+          row.appendChild(el("span", "", cleanDisplayText(h.text)));
+          searchBox.appendChild(row);
+        }
+      }
+      searchBox.hidden = false;
+      searchClear.hidden = false;
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  searchClear.addEventListener("click", () => {
+    searchInput.value = "";
+    searchBox.replaceChildren();
+    searchBox.hidden = true;
+    searchClear.hidden = true;
   });
 
   document.getElementById("consolidateBtn").addEventListener("click", async () => {
@@ -851,6 +1222,7 @@ function initEvents() {
         demo_mode: document.getElementById("demoModeToggle").checked,
         scheduled_sync_enabled: document.getElementById("scheduledSyncToggle").checked,
         ignore_muted_groups: document.getElementById("ignoreMutedToggle").checked,
+        ignore_readonly_channels: document.getElementById("ignoreReadonlyToggle").checked,
         download_beeper_media: document.getElementById("downloadMediaToggle").checked,
         telegram_mtproto_enabled: document.getElementById("telegramMtprotoToggle").checked,
         scheduled_sync_times: times,

@@ -37,11 +37,56 @@ WAITING_ON_HINTS = (
     "pending vendor",
     "pending client",
     "will send you",
-    "i'll get back",
+    "will get back",
     "get back to you",
+    "we are reviewing",
+    "reviewing and will",
+    "will let you know",
+    "will update you",
     "once they confirm",
     "waiting for",
 )
+SELF_COMMITMENT_HINTS = (
+    "i'll ",
+    "i will ",
+    "let me ",
+    "remind me",
+    "action item",
+    "todo:",
+)
+NOISE_OR_BOT_PATTERNS = (
+    "[ad]",
+    "post-close recap",
+    "pre-open brief",
+    "verification code",
+    "one-time password",
+    "otp ",
+    "password reset",
+    "mfa ",
+    "entra ",
+    "rate our service",
+    "chat has been closed",
+    "conversation has been closed",
+    "parcel is ready",
+    "pick network",
+    "auto-reply",
+    "automated message",
+    "unsubscribe",
+    "promo code",
+    "sign up now",
+)
+RESOLVED_OR_CHIT_CHAT_HINTS = (
+    "don't need to check",
+    "dont need to check",
+    "no need to check",
+    "i'll stop the",
+    "already resolved",
+    "all settled",
+    "no worries",
+    "thank you so much",
+    "thanks!",
+)
+BARE_URL_RE = re.compile(r"^\s*https?://\S+\s*$", flags=re.I)
 URGENT_HINTS = (
     "asap",
     "urgent",
@@ -480,19 +525,43 @@ class AIEngine:
         contacts: list[dict[str, Any]],
         projects: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        follow_ups: list[dict[str, Any]] = []
+        follow_ups_by_chat: dict[str, dict[str, Any]] = {}
+        saved_follow_ups: list[dict[str, Any]] = []
         timeline_events: list[dict[str, Any]] = []
         chat_reply_flags: dict[str, bool] = {}
 
         for msg in messages:
             contact = self._match_contact(msg, contacts)
             project = self._match_project(msg, projects)
-            low = msg.text.lower()
-
+            low = msg.text.lower().strip()
             is_saved = msg.platform == "telegram_saved"
+
+            # Filter out automated bots, promos, OTPs, bare reel links, and resolved chatter
+            is_noise = (
+                msg.is_automated
+                or BARE_URL_RE.match(msg.text) is not None
+                or any(p in low for p in NOISE_OR_BOT_PATTERNS)
+                or any(r in low for r in RESOLVED_OR_CHIT_CHAT_HINTS)
+            )
+            if is_noise and not is_saved and project is None:
+                chat_reply_flags.setdefault(msg.chat_id, False)
+                continue
+
             is_waiting = any(w in low for w in WAITING_ON_HINTS)
-            has_action = is_saved or is_waiting or "?" in msg.text or any(v in low for v in ACTION_VERBS)
-            needs_reply = (not msg.is_from_me) and ("?" in msg.text or any(v in low for v in ACTION_VERBS))
+            if msg.is_from_me and not is_saved:
+                has_action = any(sc in low for sc in SELF_COMMITMENT_HINTS)
+                needs_reply = False
+            else:
+                has_action = (
+                    is_saved
+                    or is_waiting
+                    or "?" in msg.text
+                    or any(v in low for v in ACTION_VERBS)
+                )
+                needs_reply = (not msg.is_from_me) and (
+                    ("?" in msg.text or any(v in low for v in ACTION_VERBS)) and not is_waiting
+                )
+
             chat_reply_flags[msg.chat_id] = bool(chat_reply_flags.get(msg.chat_id) or needs_reply or is_saved)
 
             if has_action:
@@ -517,22 +586,26 @@ class AIEngine:
                     ctype = "i_owe"
                     due_hint = "Urgent" if urgency == 3 else "Follow up"
 
-                follow_ups.append(
-                    {
-                        "title": clean_title,
-                        "context_snippet": msg.text,
-                        "source_platform": msg.platform,
-                        "chat_title": msg.chat_title,
-                        "source_message_id": msg.message_id,
-                        "contact_id": contact["id"] if contact else None,
-                        "project_id": project["id"] if project else None,
-                        "urgency": urgency,
-                        "commitment_type": ctype,
-                        "confidence": 0.75,
-                        "due_hint": due_hint,
-                        "created_at": msg.timestamp,
-                    }
-                )
+                fu_obj = {
+                    "title": clean_title,
+                    "context_snippet": msg.text[:280],
+                    "source_platform": msg.platform,
+                    "chat_id": msg.chat_id,
+                    "chat_title": msg.chat_title,
+                    "source_message_id": msg.message_id,
+                    "contact_id": contact["id"] if contact else None,
+                    "project_id": project["id"] if project else None,
+                    "urgency": urgency,
+                    "commitment_type": ctype,
+                    "confidence": 0.75,
+                    "due_hint": due_hint,
+                    "created_at": msg.timestamp,
+                }
+                # Saved Messages keep individual captures; regular chats dedupe to latest actionable per thread
+                if is_saved:
+                    saved_follow_ups.append(fu_obj)
+                else:
+                    follow_ups_by_chat[msg.chat_id] = fu_obj
 
             if project is not None:
                 summary = msg.text.strip()
@@ -546,10 +619,11 @@ class AIEngine:
                         "actor_name": msg.sender_name,
                         "source_message_id": msg.message_id,
                         "summary": summary,
-                        "raw_excerpt": msg.text,
+                        "raw_excerpt": msg.text[:400],
                     }
                 )
 
+        follow_ups = saved_follow_ups + list(follow_ups_by_chat.values())
         return {
             "follow_ups": follow_ups,
             "timeline_events": timeline_events,

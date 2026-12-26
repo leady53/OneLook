@@ -89,9 +89,14 @@ class CalendarEventUpdate(BaseModel):
 
 class FocusDraftRequest(BaseModel):
     chat_id: Optional[str] = None
-    draft_text: str = Field(..., min_length=1, max_length=4000)
+    draft_text: str = Field(default="", max_length=4000)
     message_id: Optional[str] = None
     attachment_path: Optional[str] = None
+
+
+class MuteChatRequest(BaseModel):
+    chat_id: str = ""
+    chat_title: str = ""
 
 
 class ChatTurnRequest(BaseModel):
@@ -110,6 +115,8 @@ class SettingsPatch(BaseModel):
     ai_model_preference: Optional[str] = None
     agy_cli_path: Optional[str] = None
     ignore_muted_groups: Optional[bool] = None
+    ignore_readonly_channels: Optional[bool] = None
+    ignored_chats: Optional[list[str]] = None
     default_stale_days: Optional[int] = Field(default=None, ge=1, le=60)
     timezone: Optional[str] = None
     calendar_ids: Optional[list[str]] = None

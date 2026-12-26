@@ -15,7 +15,7 @@ from app.cli import main as cli_main
 from app.config import AppSettings, save_settings
 from app.db import Database, compute_priority_score, to_iso, utc_now
 from app.integrations.ai_engine import AIEngine, _extract_json_block, _parse_time_expression
-from app.integrations.beeper import BeeperClient, _natural_sort_key, normalize_platform
+from app.integrations.beeper import BeeperClient, IncomingMessage, _natural_sort_key, clean_beeper_text, normalize_platform
 from app.integrations.gcal import CalendarService, normalize_gcal_span
 from app.main import create_app
 from app.services.chat_assistant import ChatAssistantService
@@ -491,6 +491,51 @@ def test_beeper_v4_live_quirks_matrix_exclusion_natural_sort_and_preview_fast_sk
     assert msgs2 == []
     assert snaps2 == []
     assert msg_fetch_count == 1
+
+
+def test_html_sanitizer_noise_filter_thread_dedupe_and_mute_api(client: TestClient) -> None:
+    # 1. HTML tags, entities, <galaxy_message>, and matrix.to URIs are stripped cleanly
+    dirty = (
+        "<strong>POST-CLOSE RECAP &amp; Update</strong><br>"
+        "<code>#14A8</code> &lt;galaxy_message&gt; check "
+        '<a href="https://matrix.to/#/@telegram_channel-1:beeper.local">Channel</a>'
+    )
+    cleaned = clean_beeper_text(dirty)
+    assert "<" not in cleaned and ">" not in cleaned
+    assert "&amp;" not in cleaned
+    assert "matrix.to" not in cleaned
+    assert "POST-CLOSE RECAP & Update" in cleaned
+
+    # 2. Local triage skips bots, bare reel URLs, own non-commitment msgs, dedupes per thread, and marks Waiting On
+    ai = AIEngine(AppSettings(demo_mode=False))
+    now_iso = to_iso(utc_now())
+    batch = [
+        IncomingMessage("m1", "c-bot", "Trading Bot", "telegram", "Trading Bot", "", "POST-CLOSE RECAP: please check", now_iso, is_automated=True),
+        IncomingMessage("m2", "c-reel", "Friend", "whatsapp", "Friend", "", "https://www.instagram.com/reel/abc123/", now_iso),
+        IncomingMessage("m3", "c-clinic", "Clinic", "whatsapp", "Me", "", "Can I book tomorrow?", now_iso, is_from_me=True),
+        IncomingMessage("m4", "c-clinic", "Clinic", "whatsapp", "Clinic", "", "Please share your NRIC to confirm slot.", now_iso, is_from_me=False),
+        IncomingMessage("m5", "c-clinic", "Clinic", "whatsapp", "Clinic", "", "Can you confirm 3pm works?", now_iso, is_from_me=False),
+        IncomingMessage("m6", "c-review", "Partner", "whatsapp", "Partner", "", "Noted we are reviewing and will get back by tomorrow.", now_iso, is_from_me=False),
+    ]
+    res = ai._local_consolidate(batch, [], [])
+    titles = [f["title"] for f in res["follow_ups"]]
+    assert len(res["follow_ups"]) == 2
+    assert not any("RECAP" in t or "instagram" in t for t in titles)
+    clinic_fu = next(f for f in res["follow_ups"] if f["chat_id"] == "c-clinic")
+    assert clinic_fu["commitment_type"] == "i_owe"
+    assert "3pm" in clinic_fu["title"]
+    partner_fu = next(f for f in res["follow_ups"] if f["chat_id"] == "c-review")
+    assert partner_fu["commitment_type"] == "waiting_on"
+
+    # 3. Mute / Unmute API hides noisy chat & removes its items immediately
+    mute_resp = client.post("/api/chats/mute", json={"chat_id": "demo-wa-samir", "chat_title": "Samir Patel"})
+    assert mute_resp.status_code == 200
+    dash_after = mute_resp.json()["dashboard"]
+    assert "Samir Patel" in dash_after["settings"]["ignored_chats"]
+    assert all(c["chat_id"] != "demo-wa-samir" for c in dash_after["priority_chats"])
+    unmute_resp = client.post("/api/chats/unmute", json={"chat_id": "demo-wa-samir", "chat_title": "Samir Patel"})
+    assert unmute_resp.status_code == 200
+    assert "Samir Patel" not in unmute_resp.json()["dashboard"]["settings"]["ignored_chats"]
 
 
 def test_cli_antigravity_remote_pipeline_fts5_and_auto_resolution(

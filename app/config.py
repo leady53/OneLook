@@ -59,6 +59,8 @@ class AppSettings(BaseModel):
     ai_model_preference: str = ""  # Blank uses active Antigravity subscription default model
     agy_cli_path: str = ""  # Blank auto-detects `agy` on PATH / standard install dirs
     ignore_muted_groups: bool = True
+    ignore_readonly_channels: bool = True
+    ignored_chats: list[str] = Field(default_factory=list)
     default_stale_days: int = 3
     timezone: str = "Asia/Singapore"
     calendar_ids: list[str] = Field(default_factory=lambda: ["primary"])
